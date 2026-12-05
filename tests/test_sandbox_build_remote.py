@@ -58,11 +58,12 @@ case "$cmd" in
         if [ "${STUB_USTC_BROKEN:-0}" = "1" ] && printf '%s' "$url" | grep -q ustc; then
             exit 1
         fi
+        # remote-ls prefixes the kind (runtime/…, app/…); flatpak list does not.
         if [ "$mode" = "--runtime" ]; then
             printf '%s\n' $STUB_AVAILABLE \
-                | sed 's|^|org.freedesktop.Platform/x86_64/|'
+                | sed 's|^|runtime/org.freedesktop.Platform/x86_64/|'
         else
-            echo "org.example.App/x86_64/stable"
+            echo "app/org.example.App/x86_64/stable"
         fi
         exit 0
         ;;
@@ -229,6 +230,14 @@ class SandboxRemoteTests(unittest.TestCase):
             url="", installed="", available="23.08 22.08")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("org.freedesktop.Platform/x86_64/23.08",
+                      " ".join(self.calls(log, "install")))
+
+    def test_unknown_but_newer_branch_is_used_as_a_last_resort(self):
+        """A branch newer than our list must still be picked, not skipped."""
+        result, log = self.run_section(
+            url="", installed="", available="24.08 26.08")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("org.freedesktop.Platform/x86_64/24.08",
                       " ".join(self.calls(log, "install")))
 
 

@@ -86,23 +86,30 @@ prepare_flathub() {
 
 # ---- 运行时与扩展：缺什么装什么 -----------------------------------------
 installed_branch() {
+    # `flatpak list --columns=ref` prints bare refs: platform/x86_64/25.08
     flatpak list --runtime --columns=ref 2>/dev/null \
         | sed -n "s|^${BASE_RUNTIME}/${ARCH}/||p" | sort -V | tail -1
 }
 
+remote_branches() {
+    # `flatpak remote-ls --columns=ref` prefixes the kind: runtime/…
+    flatpak remote-ls --user --runtime "$1" --columns=ref 2>/dev/null \
+        | sed -n "s|^\(runtime/\)\?${BASE_RUNTIME}/${ARCH}/||p" \
+        | grep -E '^[0-9]+\.[0-9]+$' | sort -V | uniq
+}
+
 pick_branch() {
     # 优先已知稳定的分支，其次取远端最新的纯数字分支
-    local branch
+    local available branch
+    available="$(remote_branches "$1" || true)"
+    [ -n "$available" ] || return 0
     for branch in 25.08 24.08 23.08 22.08; do
-        if flatpak remote-ls --user --runtime "$1" --columns=ref 2>/dev/null \
-                | grep -qx "${BASE_RUNTIME}/${ARCH}/${branch}"; then
+        if printf '%s\n' "$available" | grep -qx "$branch"; then
             printf '%s\n' "$branch"
             return 0
         fi
     done
-    flatpak remote-ls --user --runtime "$1" --columns=ref 2>/dev/null \
-        | sed -n "s|^${BASE_RUNTIME}/${ARCH}/||p" \
-        | grep -E '^[0-9]+\.[0-9]+$' | sort -V | tail -1
+    printf '%s\n' "$available" | tail -1
 }
 
 prepare_flathub
