@@ -36,6 +36,9 @@ def make_config(tmp: Path) -> SimpleNamespace:
         wine_path=str(tmp / "missing" / "wine"),
         wine_arch="win64",
         config_dir=tmp / "config",
+        default_wine_path="",
+        set_default_wine=lambda path: None,
+        clear_default_wine=lambda path=None: None,
     )
 
 

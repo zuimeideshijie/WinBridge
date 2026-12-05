@@ -92,7 +92,7 @@ def _fetch_releases(repo: str, timeout: int = 8,
     for url in _api_urls(repo, per_page):
         try:
             request = urllib.request.Request(
-                url, headers={"User-Agent": "WinBridge/1.3.4"})
+                url, headers={"User-Agent": "WinBridge/1.3.5"})
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 data = json.loads(response.read().decode("utf-8", "replace"))
             if isinstance(data, list):
@@ -233,6 +233,78 @@ class WineRuntimeManager:
                 return candidate
         return None
 
+    def _system_entry(self) -> dict:
+        """The system Wine shaped like an ``installed()`` entry."""
+        system = self.system_wine()
+        return {
+            "id": "system",
+            "label": "系统 Wine",
+            "version": system["version"],
+            "wine_path": system["path"],
+            "path": system["target"] or system["path"],
+            "archive": "",
+        }
+
+    def default_wine(self) -> dict:
+        """The Wine new bottles start from.
+
+        An explicit choice wins; without one the runner installed **first**
+        (the oldest directory) is used, then the system Wine. Returns an
+        ``installed()``-shaped dict plus ``source`` in ``("user",
+        "first-installed", "system", "none")``.
+        """
+        chosen = self.config.default_wine_path
+        if chosen:
+            real = os.path.realpath(chosen)
+            for runner in self.installed():
+                if os.path.realpath(runner["wine_path"]) == real:
+                    return {**runner, "source": "user"}
+            system = self._system_entry()
+            if system["wine_path"] and os.path.realpath(
+                    system["wine_path"]) == real:
+                return {**system, "source": "user"}
+            # The chosen Wine is gone (deleted or replaced): forget it and
+            # fall through to the automatic default.
+            self.config.clear_default_wine(chosen)
+        runners = self.installed()
+        if runners:
+            # installed() is newest-first, so the last entry is the one that
+            # was installed first.
+            return {**runners[-1], "source": "first-installed"}
+        system = self._system_entry()
+        if Path(system["wine_path"] or "").exists():
+            return {**system, "source": "system"}
+        return {**system, "id": "", "label": "", "version": "",
+                "wine_path": "", "path": "", "source": "none"}
+
+    def is_default(self, wine_path: str) -> bool:
+        """Is this the Wine new bottles will use?"""
+        default = self.default_wine().get("wine_path") or ""
+        if not default or not wine_path:
+            return False
+        return os.path.realpath(default) == os.path.realpath(wine_path)
+
+    def set_default(self, wine_path: str) -> tuple:
+        """Make ``wine_path`` the Wine new bottles use.
+
+        Returns ``(ok, message)``.
+        """
+        if not wine_path or not Path(wine_path).is_file():
+            return False, "该 Wine 可执行文件不存在"
+        self.config.set_default_wine(wine_path)
+        label = wine_path
+        for runner in self.installed():
+            if os.path.realpath(runner["wine_path"]) == os.path.realpath(
+                    wine_path):
+                label = f"{runner['label']} {runner['version']}".strip()
+                break
+        else:
+            system = self._system_entry()
+            if system["wine_path"] and os.path.realpath(
+                    system["wine_path"]) == os.path.realpath(wine_path):
+                label = f"系统 Wine {system['version']}".strip()
+        return True, f"已将「{label}」设为默认 Wine，新建容器会自动使用它"
+
     @staticmethod
     def version_key(version: str) -> tuple:
         """Numeric part of a runner version, for ordering.
@@ -298,6 +370,8 @@ class WineRuntimeManager:
                 cached.unlink(missing_ok=True)
             except OSError:
                 pass
+        # A deleted Wine cannot stay the default for new bottles.
+        self.config.clear_default_wine(runner.get("wine_path") or "")
         return True, f"已删除 {root.name}"
 
     def _dpkg_packages(self, path: Path) -> List[str]:
@@ -393,6 +467,10 @@ class WineRuntimeManager:
         if result.returncode != 0:
             detail = (result.stderr or result.stdout or "").strip()
             return False, detail[-400:] or "删除命令执行失败"
+        # The deleted binary may still be recorded as the default Wine.
+        for candidate in (plan["path"], plan["target"]):
+            if candidate:
+                self.config.clear_default_wine(candidate)
         return True, "系统 Wine 已删除"
 
     def install(self, build_id: str,
@@ -476,14 +554,82 @@ class WineRuntimeManager:
             }
             (dest / "runner.json").write_text(
                 json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-            report(100, f"{build['label']} {asset['version']} 安装完成")
-            return True, str(wine_path)
+
+            # An update must not leave the previous release behind: bottles
+            # would keep running the old Wine and the runners directory would
+            # collect dead copies. Cleaning up must never mask a successful
+            # install, so a failure here is reported without the summary only.
+            retired: List[dict] = []
+            try:
+                retired = self.retire_older_runners(
+                    build_id, str(wine_path), asset["version"])
+            except Exception as cleanup_error:  # noqa: BLE001
+                report(100, f"清理旧版本时出错：{cleanup_error}")
+            summary = f"{build['label']} {asset['version']}"
+            for record in retired:
+                summary += self._retire_summary(record)
+            report(100, f"{summary} 安装完成")
+            return True, summary
         except InstallCancelled:
             raise
         except Exception as error:  # noqa: BLE001 - report to the dialog
             return False, str(error)
         finally:
             shutil.rmtree(temp_root, ignore_errors=True)
+
+    @staticmethod
+    def _retire_summary(record: dict) -> str:
+        """One line describing a superseded runner that was removed."""
+        state = "已删除旧版本" if record["deleted"] else "旧版本删除失败"
+        bottles = record.get("bottles") or []
+        if bottles:
+            state += f"，{len(bottles)} 个容器已切换到新版本"
+        return f"（{state} {record['version']}）"
+
+    def retire_older_runners(self, build_id: str, keep_path: str,
+                             version: str) -> List[dict]:
+        """Delete superseded runners of one build and repoint their bottles.
+
+        Only strictly older versions of the same build are removed, so
+        installing an older release by hand never deletes a newer one. Every
+        bottle that pointed at a removed runner is switched to ``keep_path``
+        first — otherwise it would keep a Wine path that no longer exists and
+        fail to start.
+
+        Returns one ``{version, path, deleted, bottles}`` record per retired
+        runner.
+        """
+        from .bottle import BottleManager
+
+        keep = os.path.realpath(keep_path or "")
+        new_key = self.version_key(version)
+        records: List[dict] = []
+        bottles = BottleManager(self.config).list_bottles()
+        for runner in self.installed():
+            if runner["id"] != build_id:
+                continue
+            if os.path.realpath(runner["wine_path"]) == keep:
+                continue
+            if self.version_key(runner["version"]) >= new_key:
+                continue
+            old = os.path.realpath(runner["wine_path"])
+            moved = []
+            for bottle in bottles:
+                try:
+                    if os.path.realpath(bottle.wine_path or "") != old:
+                        continue
+                except OSError:
+                    continue
+                bottle.wine_path = keep_path
+                moved.append(bottle.name)
+            deleted, _message = self.delete_runner(runner)
+            records.append({
+                "version": runner["version"],
+                "path": runner["path"],
+                "deleted": deleted,
+                "bottles": moved,
+            })
+        return records
 
     @staticmethod
     def _find_wine_root(extract_dir: Path, relative: str) -> tuple:

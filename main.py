@@ -113,7 +113,7 @@ def main():
 
     app = QApplication(sys.argv)
     app.setApplicationName("WinBridge")
-    app.setApplicationVersion("1.3.4")
+    app.setApplicationVersion("1.3.5")
     app.setOrganizationName("WinBridge")
 
     # Initialize theme

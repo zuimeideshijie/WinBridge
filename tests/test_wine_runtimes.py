@@ -1,24 +1,39 @@
 """Tests for the one-click Wine runner installer."""
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 from winbridge.core import wine_runtimes
+from winbridge.core.bottle import Bottle
 from winbridge.core.wine_runtimes import WineRuntimeManager
 
 
-def make_manager(tmp: Path):
-    config = SimpleNamespace(
-        data_dir=tmp,
-        cache_dir=tmp / "cache",
-        components_dir=tmp / "components",
-        wine_path="/usr/bin/wine",
-    )
-    return WineRuntimeManager(config)
+class FakeConfig:
+    """Stands in for ``core.config.Config``: only what the manager touches."""
+
+    def __init__(self, root: Path, wine_path: str = "/usr/bin/wine"):
+        self.data_dir = root
+        self.cache_dir = root / "cache"
+        self.components_dir = root / "components"
+        self.bottles_dir = root / "bottles"
+        self.wine_path = wine_path
+        self.wine_arch = "win64"
+        self.default_wine_path = ""
+
+    def set_default_wine(self, path: str):
+        self.default_wine_path = path or ""
+
+    def clear_default_wine(self, path: str = None):
+        if path is None or self.default_wine_path == path:
+            self.default_wine_path = ""
+
+
+def make_manager(tmp: Path, wine_path: str = "/usr/bin/wine"):
+    return WineRuntimeManager(FakeConfig(tmp, wine_path))
 
 
 class ResolveAssetTests(unittest.TestCase):
@@ -165,10 +180,7 @@ class SystemWinePlanTests(unittest.TestCase):
         (self.wine_root / "bin").mkdir(parents=True)
         self.wine = self.wine_root / "bin" / "wine"
         self.wine.write_text("")
-        self.config = SimpleNamespace(
-            wine_path=str(self.wine), data_dir=self.root,
-            cache_dir=self.root / "cache",
-            components_dir=self.root / "components")
+        self.config = FakeConfig(self.root, wine_path=str(self.wine))
         self.manager = WineRuntimeManager(self.config)
 
     def test_portable_tree_plan(self):
@@ -267,6 +279,149 @@ class AvailableBuildsTests(unittest.TestCase):
         self.assertEqual(ids, ["wine11", "soda", "proton11", "winege"])
         self.assertTrue(all(build["description"] for build in
                             wine_runtimes.available_builds()))
+
+
+class DefaultWineTests(unittest.TestCase):
+    """Which Wine a new bottle starts from."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        self.manager = make_manager(self.root)
+
+    def add_runner(self, build_id: str, version: str, mtime: int) -> str:
+        runner = self.root / "runners" / f"{build_id}-{version}"
+        (runner / "bin").mkdir(parents=True)
+        wine = runner / "bin" / "wine"
+        wine.write_text("")
+        (runner / "runner.json").write_text(json.dumps({
+            "id": build_id, "label": build_id, "version": version,
+            "wine_path": str(wine),
+        }), encoding="utf-8")
+        # installed() orders by directory mtime: oldest == installed first.
+        os.utime(runner, (mtime, mtime))
+        return str(wine)
+
+    def test_the_first_installed_runner_is_the_default(self):
+        first = self.add_runner("soda", "soda-11.0-9", 1_000)
+        self.add_runner("soda", "soda-11.0-10", 2_000)
+
+        default = self.manager.default_wine()
+        self.assertEqual(default["wine_path"], first)
+        self.assertEqual(default["source"], "first-installed")
+        self.assertTrue(self.manager.is_default(first))
+
+    def test_an_explicit_choice_wins(self):
+        self.add_runner("soda", "soda-11.0-9", 1_000)
+        newer = self.add_runner("proton11", "GE-Proton11-12", 2_000)
+
+        ok, _message = self.manager.set_default(newer)
+        self.assertTrue(ok)
+        default = self.manager.default_wine()
+        self.assertEqual(default["wine_path"], newer)
+        self.assertEqual(default["source"], "user")
+
+    def test_a_deleted_default_falls_back_to_the_first_runner(self):
+        first = self.add_runner("soda", "soda-11.0-9", 1_000)
+        gone = self.add_runner("proton11", "GE-Proton11-12", 2_000)
+        self.manager.set_default(gone)
+
+        self.manager.delete_runner(
+            {"path": str(Path(gone).parent.parent), "wine_path": gone})
+
+        default = self.manager.default_wine()
+        self.assertEqual(default["wine_path"], first)
+        self.assertEqual(default["source"], "first-installed")
+
+    def test_system_wine_is_the_default_without_runners(self):
+        system = self.root / "system" / "bin" / "wine"
+        system.parent.mkdir(parents=True)
+        system.write_text("")
+        self.manager = make_manager(self.root, wine_path=str(system))
+
+        default = self.manager.default_wine()
+        self.assertEqual(default["wine_path"], str(system))
+        self.assertEqual(default["source"], "system")
+
+    def test_nothing_usable(self):
+        self.manager = make_manager(
+            self.root, wine_path=str(self.root / "missing" / "wine"))
+        self.assertEqual(self.manager.default_wine()["source"], "none")
+        self.assertEqual(self.manager.default_wine()["wine_path"], "")
+
+
+class RetireOlderRunnersTests(unittest.TestCase):
+    """An update must not leave the previous release behind."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        self.manager = make_manager(self.root)
+
+    def add_runner(self, build_id: str, version: str) -> dict:
+        runner = self.root / "runners" / f"{build_id}-{version}"
+        (runner / "bin").mkdir(parents=True)
+        wine = runner / "bin" / "wine"
+        wine.write_text("")
+        (runner / "runner.json").write_text(json.dumps({
+            "id": build_id, "label": build_id, "version": version,
+            "wine_path": str(wine),
+        }), encoding="utf-8")
+        return {"id": build_id, "label": build_id, "version": version,
+                "wine_path": str(wine), "path": str(runner)}
+
+    def add_bottle(self, name: str, wine_path: str):
+        prefix = self.manager.config.bottles_dir / name
+        prefix.mkdir(parents=True)
+        (prefix / "user.reg").write_text("#arch=win64\n")
+        (prefix / "bottle.json").write_text(json.dumps({
+            "name": name, "wine_path": wine_path}), encoding="utf-8")
+        return Bottle(str(prefix), config=self.manager.config)
+
+    def test_deletes_the_old_version_and_repoints_its_bottles(self):
+        old = self.add_runner("soda", "soda-11.0-9")
+        new = self.add_runner("soda", "soda-11.0-10")
+        bottle = self.add_bottle("game", old["wine_path"])
+
+        records = self.manager.retire_older_runners(
+            "soda", new["wine_path"], "soda-11.0-10")
+
+        self.assertEqual(len(records), 1)
+        self.assertTrue(records[0]["deleted"])
+        self.assertEqual(records[0]["bottles"], ["game"])
+        self.assertFalse(Path(old["path"]).exists())
+        # The repoint is written to bottle.json; a Bottle object created
+        # before the update keeps its own copy in memory.
+        reloaded = Bottle(str(bottle.path), config=self.manager.config)
+        self.assertEqual(reloaded.wine_path, new["wine_path"])
+        self.assertEqual([runner["version"]
+                          for runner in self.manager.installed()],
+                         ["soda-11.0-10"])
+
+    def test_installing_an_older_release_keeps_the_newer_one(self):
+        new = self.add_runner("soda", "soda-11.0-10")
+        old = self.add_runner("soda", "soda-11.0-9")
+
+        records = self.manager.retire_older_runners(
+            "soda", old["wine_path"], "soda-11.0-9")
+
+        self.assertEqual(records, [])
+        self.assertTrue(Path(new["path"]).exists())
+
+    def test_other_builds_and_bottles_are_untouched(self):
+        old = self.add_runner("soda", "soda-11.0-9")
+        proton = self.add_runner("proton11", "GE-Proton11-12")
+        new = self.add_runner("soda", "soda-11.0-10")
+        other = self.add_bottle("proton-bottle", proton["wine_path"])
+
+        self.manager.retire_older_runners("soda", new["wine_path"],
+                                          "soda-11.0-10")
+
+        self.assertTrue(Path(proton["path"]).exists())
+        self.assertEqual(other.wine_path, proton["wine_path"])
+        self.assertFalse(Path(old["path"]).exists())
 
 
 if __name__ == "__main__":

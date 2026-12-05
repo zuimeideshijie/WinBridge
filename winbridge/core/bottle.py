@@ -136,9 +136,12 @@ class Bottle:
     @wine_path.setter
     def wine_path(self, value: str):
         self._meta["wine_path"] = value
-        self._save_meta()
         # Recreate Wine instance with the new path
         self.wine = Wine(value if value else self.config.wine_path)
+        # The stored version belongs to the runner that was replaced; leaving
+        # it would show the old Wine in the container overview.
+        self._meta["version"] = self.wine.version
+        self._save_meta()
 
     @property
     def sandbox(self) -> str:

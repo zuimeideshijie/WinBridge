@@ -7,7 +7,7 @@ from pathlib import Path
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 from PyQt5.QtGui import QFont, QPixmap
 from PyQt5.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
+    QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QGridLayout,
     QLabel, QLineEdit, QPushButton, QComboBox,
     QRadioButton, QCheckBox, QGroupBox, QTextEdit,
     QTableWidget, QTableWidgetItem, QHeaderView, QWidget,
@@ -26,6 +26,13 @@ from ..core.wine_runtimes import WineRuntimeManager, available_builds
 from ..core.sandbox import app_installed as sandbox_available
 
 
+def same_wine(path_a: str, path_b: str) -> bool:
+    """Do two Wine paths resolve to the same binary?"""
+    if not path_a or not path_b:
+        return False
+    return os.path.realpath(path_a) == os.path.realpath(path_b)
+
+
 class CreateBottleDialog(QDialog):
     """Dialog for creating a new bottle — Windows native style."""
 
@@ -40,9 +47,14 @@ class CreateBottleDialog(QDialog):
         self.adjustSize()
 
     def setup_ui(self):
-        """Setup the dialog UI."""
+        """Setup the dialog UI.
+
+        Labels sit in a narrow left column, the fields in a stretching right
+        one: a single flat column made the dialog tall and gave every field a
+        different width.
+        """
         layout = QVBoxLayout(self)
-        layout.setSpacing(10)
+        layout.setSpacing(12)
         layout.setContentsMargins(26, 22, 26, 22)
 
         # Title
@@ -54,55 +66,67 @@ class CreateBottleDialog(QDialog):
         subtitle.setObjectName("hint")
         layout.addWidget(subtitle)
 
-        # Name
-        name_label = QLabel("容器名称")
-        name_label.setObjectName("fieldLabel")
-        layout.addWidget(name_label)
+        form = QGridLayout()
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(10)
+        form.setColumnStretch(0, 0)
+        form.setColumnStretch(1, 1)
+        form.setAlignment(Qt.AlignTop)
+        layout.addLayout(form)
+        self._form_row = 0
+
+        def field(label_text: str, widget, hint=None):
+            """One labelled row: label left, widget (and hint) right."""
+            label = QLabel(label_text)
+            label.setObjectName("fieldLabel")
+            form.addWidget(label, self._form_row, 0,
+                           Qt.AlignTop | Qt.AlignLeft)
+            if hint is None:
+                form.addWidget(widget, self._form_row, 1)
+            else:
+                # The hint shares the widget's cell: a hint in its own grid
+                # row gets clipped, because the grid ignores the wrapped
+                # label's height-for-width.
+                cell = QWidget()
+                cell_layout = QVBoxLayout(cell)
+                cell_layout.setContentsMargins(0, 0, 0, 0)
+                cell_layout.setSpacing(4)
+                cell_layout.addWidget(widget)
+                cell_layout.addWidget(hint)
+                form.addWidget(cell, self._form_row, 1)
+            self._form_row += 1
+
+        def radio_row(*radios):
+            """A row of radio buttons in one flat container."""
+            holder = QWidget()
+            holder_layout = QHBoxLayout(holder)
+            holder_layout.setContentsMargins(0, 0, 0, 0)
+            holder_layout.setSpacing(16)
+            for radio in radios:
+                holder_layout.addWidget(radio)
+            holder_layout.addStretch()
+            return holder
 
         self.bottle_name = QLineEdit()
         self.bottle_name.setPlaceholderText("例如: myapp, game1, office...")
-        layout.addWidget(self.bottle_name)
-
-        # Architecture
-        arch_label = QLabel("架构")
-        arch_label.setObjectName("fieldLabel")
-        layout.addWidget(arch_label)
-
-        arch_layout = QHBoxLayout()
-        arch_layout.setSpacing(10)
+        field("容器名称", self.bottle_name)
 
         self.arch_64 = QRadioButton("64 位 (Win64)")
         self.arch_64.setChecked(True)
-        arch_layout.addWidget(self.arch_64)
-
         self.arch_32 = QRadioButton("32 位 (Win32)")
-        arch_layout.addWidget(self.arch_32)
-
         # Radio buttons sharing a parent are auto-exclusive, so the arch pair
         # and the runtime pair below would otherwise behave as one group:
         # picking "flatpak 沙箱" would silently uncheck the architecture.
         self.arch_group = QButtonGroup(self)
         self.arch_group.addButton(self.arch_64)
         self.arch_group.addButton(self.arch_32)
-
-        arch_layout.addStretch()
-        layout.addLayout(arch_layout)
-
-        # Environment
-        env_label = QLabel("环境类型")
-        env_label.setObjectName("fieldLabel")
-        layout.addWidget(env_label)
+        field("架构", radio_row(self.arch_64, self.arch_32))
 
         self.environment_combo = QComboBox()
         # Item data holds the environment key; the text is only for display
         for key, label in ENVIRONMENT_LABELS.items():
             self.environment_combo.addItem(label, key)
-        layout.addWidget(self.environment_combo)
-
-        # Windows Version
-        winver_label = QLabel("Windows 版本")
-        winver_label.setObjectName("fieldLabel")
-        layout.addWidget(winver_label)
+        field("环境类型", self.environment_combo)
 
         self.windows_version_combo = QComboBox()
         for version in WINDOWS_VERSIONS:
@@ -110,24 +134,24 @@ class CreateBottleDialog(QDialog):
                 windows_version_label(version), version)
         index = self.windows_version_combo.findData("win10")
         self.windows_version_combo.setCurrentIndex(index if index >= 0 else 0)
-        layout.addWidget(self.windows_version_combo)
+        field("Windows 版本", self.windows_version_combo)
 
-        # Wine Version
-        wine_label = QLabel("Wine 版本")
-        wine_label.setObjectName("fieldLabel")
-        layout.addWidget(wine_label)
-
-        wine_ver_layout = QHBoxLayout()
-        wine_ver_layout.setSpacing(10)
+        # Wine source, an optional custom path and the runner manager share
+        # one row so the dialog does not grow a second line for each of them.
+        wine_widget = QWidget()
+        wine_ver_layout = QHBoxLayout(wine_widget)
+        wine_ver_layout.setContentsMargins(0, 0, 0, 0)
+        wine_ver_layout.setSpacing(8)
 
         self.wine_source_combo = QComboBox()
-        self.wine_source_combo.currentIndexChanged.connect(self.on_wine_source_changed)
-        wine_ver_layout.addWidget(self.wine_source_combo, 1)
+        self.wine_source_combo.currentIndexChanged.connect(
+            self.on_wine_source_changed)
+        wine_ver_layout.addWidget(self.wine_source_combo, 3)
 
         self.wine_path_input = QLineEdit()
         self.wine_path_input.setPlaceholderText("选择 Wine 二进制文件...")
         self.wine_path_input.setVisible(False)
-        wine_ver_layout.addWidget(self.wine_path_input, 2)
+        wine_ver_layout.addWidget(self.wine_path_input, 3)
 
         self.btn_browse_wine = QPushButton("浏览...")
         self.btn_browse_wine.setVisible(False)
@@ -142,37 +166,25 @@ class CreateBottleDialog(QDialog):
         self.btn_download_wine.clicked.connect(self.open_wine_manager)
         wine_ver_layout.addWidget(self.btn_download_wine)
 
-        layout.addLayout(wine_ver_layout)
-
         self.wine_ver_hint = QLabel(f"当前: {self.wine.version}")
         self.wine_ver_hint.setObjectName("hint")
-        layout.addWidget(self.wine_ver_hint)
+        self.wine_ver_hint.setWordWrap(True)
+        field("Wine 版本", wine_widget, self.wine_ver_hint)
         self._fill_wine_sources()
 
         # Runtime: host Wine vs. flatpak sandbox (own Mesa/Vulkan)
-        runtime_label = QLabel("运行环境")
-        runtime_label.setObjectName("fieldLabel")
-        layout.addWidget(runtime_label)
-
-        runtime_layout = QHBoxLayout()
-        runtime_layout.setSpacing(10)
-        self.runtime_host = QRadioButton("宿主机（默认）")
+        self.runtime_host = QRadioButton("宿主机")
         self.runtime_host.setChecked(True)
-        runtime_layout.addWidget(self.runtime_host)
         self.runtime_sandbox = QRadioButton("flatpak 沙箱")
-        runtime_layout.addWidget(self.runtime_sandbox)
-
         self.runtime_group = QButtonGroup(self)
         self.runtime_group.addButton(self.runtime_host)
         self.runtime_group.addButton(self.runtime_sandbox)
 
-        runtime_layout.addStretch()
-        layout.addLayout(runtime_layout)
-
         self.runtime_hint = QLabel()
         self.runtime_hint.setObjectName("hint")
         self.runtime_hint.setWordWrap(True)
-        layout.addWidget(self.runtime_hint)
+        field("运行环境", radio_row(self.runtime_host, self.runtime_sandbox),
+              self.runtime_hint)
 
         if sandbox_available():
             self.runtime_hint.setText(
@@ -184,18 +196,17 @@ class CreateBottleDialog(QDialog):
                 "未安装沙箱运行时，先执行 winbridge-sandbox-runtime"
                 "（源码目录下为 packaging/build-sandbox-runtime.sh）")
 
-        # Description
-        desc_label = QLabel("描述 (可选)")
-        desc_label.setObjectName("fieldLabel")
-        layout.addWidget(desc_label)
-
         self.description = QTextEdit()
         self.description.setPlaceholderText("添加容器描述...")
-        self.description.setMaximumHeight(70)
-        layout.addWidget(self.description)
+        self.description.setFixedHeight(64)
+        field("描述 (可选)", self.description)
 
         # Pre-install the components every Windows program expects. The first
         # bottle pays for it (~15 min); after that it is a template copy.
+        preinstall_widget = QWidget()
+        preinstall_layout = QVBoxLayout(preinstall_widget)
+        preinstall_layout.setContentsMargins(0, 2, 0, 0)
+        preinstall_layout.setSpacing(4)
         self.preinstall_check = QCheckBox(
             "预装运行库与字体（VC++ 2022、Core/CJK 字体、.NET 4.8）")
         self.preinstall_check.setChecked(True)
@@ -203,12 +214,13 @@ class CreateBottleDialog(QDialog):
             "首次需要十几分钟（.NET 4.8 安装慢），完成后会存成基础模板，"
             "以后新建容器直接复制，几秒就好")
         self.preinstall_check.toggled.connect(self._update_preinstall_hint)
-        layout.addWidget(self.preinstall_check)
-
         self.preinstall_hint = QLabel()
         self.preinstall_hint.setObjectName("hint")
         self.preinstall_hint.setWordWrap(True)
-        layout.addWidget(self.preinstall_hint)
+        preinstall_layout.addWidget(self.preinstall_check)
+        preinstall_layout.addWidget(self.preinstall_hint)
+        form.addWidget(preinstall_widget, self._form_row, 0, 1, 2)
+        self._form_row += 1
         self._update_preinstall_hint(self.preinstall_check.isChecked())
 
         # Spacer
@@ -242,20 +254,32 @@ class CreateBottleDialog(QDialog):
         combo = getattr(self, "wine_source_combo", None)
         if combo is None:
             return
+        manager = WineRuntimeManager(self.config)
+        default = manager.default_wine()
+        default_path = default.get("wine_path") or ""
         system_path = self.config.wine_path
         system_exists = bool(system_path) and Path(system_path).exists()
         if select_path is None:
             if combo.count():
                 select_path = combo.currentData()
-            elif system_exists:
-                select_path = system_path
+            else:
+                # New bottles start from the default Wine (the first one
+                # installed, or the one marked "默认" in Wine 版本管理).
+                select_path = default_path or (
+                    system_path if system_exists else None)
         combo.blockSignals(True)
         combo.clear()
         if system_exists:
-            combo.addItem(f"系统默认 Wine（{self.wine.version}）", system_path)
-        for runner in WineRuntimeManager(self.config).installed():
+            label = f"系统默认 Wine（{self.wine.version}）"
+            if same_wine(default_path, system_path):
+                label += " · 默认"
+            combo.addItem(label, system_path)
+        for runner in manager.installed():
             suffix = f" {runner['version']}" if runner["version"] else ""
-            combo.addItem(f"{runner['label']}{suffix}", runner["wine_path"])
+            label = f"{runner['label']}{suffix}"
+            if same_wine(default_path, runner["wine_path"]):
+                label += " · 默认"
+            combo.addItem(label, runner["wine_path"])
         combo.addItem("自定义路径...", None)
         index = combo.findData(select_path)
         if index < 0:
@@ -278,12 +302,13 @@ class CreateBottleDialog(QDialog):
         dialog = WineManagerDialog(self.config, self)
         dialog.exec_()
         if dialog.changed:
-            runners = WineRuntimeManager(self.config).installed()
-            self._fill_wine_sources(
-                runners[0]["wine_path"] if runners else None)
-            if runners:
+            manager = WineRuntimeManager(self.config)
+            default = manager.default_wine()
+            self._fill_wine_sources(default.get("wine_path") or None)
+            if default.get("wine_path"):
                 self.wine_ver_hint.setText(
-                    f"已选择: {runners[0]['label']} {runners[0]['version']}")
+                    f"已选择: {default['label']} {default.get('version') or ''}"
+                    .strip())
 
     def on_wine_source_changed(self, index: int):
         """Handle Wine source selection change."""
@@ -635,7 +660,9 @@ class WineManagerDialog(QDialog):
         self._thread = None
         self._cancel_event = None
         self.setWindowTitle("Wine 版本管理")
-        self.setMinimumWidth(640)
+        # Four columns including the runner path: 640 left the path elided to
+        # the point of being useless.
+        self.setMinimumWidth(720)
         self.setModal(True)
         self.setup_ui()
         self.refresh_state()
@@ -651,7 +678,8 @@ class WineManagerDialog(QDialog):
 
         hint = QLabel(
             "管理已安装的 Wine 版本，或从镜像站下载新的版本。"
-            "容器可在配置页单独选择使用哪一个。")
+            "设为默认的版本会在新建容器时自动选中；容器也可以在配置页单独"
+            "选择使用哪一个。")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -660,21 +688,24 @@ class WineManagerDialog(QDialog):
         installed_label.setObjectName("sectionTitle")
         layout.addWidget(installed_label)
 
-        self.installed_table = QTableWidget(0, 3)
-        self.installed_table.setHorizontalHeaderLabels(["名称", "版本", "路径"])
-        self.installed_table.horizontalHeader().setSectionResizeMode(
-            0, QHeaderView.ResizeToContents)
-        self.installed_table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeToContents)
-        self.installed_table.horizontalHeader().setStretchLastSection(True)
+        self.installed_table = QTableWidget(0, 4)
+        self.installed_table.setHorizontalHeaderLabels(
+            ["名称", "版本", "默认", "路径"])
+        header = self.installed_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.Stretch)
         self.installed_table.verticalHeader().setVisible(False)
         self.installed_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.installed_table.setSelectionMode(QTableWidget.SingleSelection)
         self.installed_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.installed_table.setMaximumHeight(160)
+        self.installed_table.setAlternatingRowColors(True)
+        self.installed_table.setMinimumHeight(120)
+        self.installed_table.setMaximumHeight(190)
         self.installed_table.itemSelectionChanged.connect(
-            self._update_delete_button)
-        layout.addWidget(self.installed_table)
+            self._update_row_buttons)
+        layout.addWidget(self.installed_table, 1)
 
         installed_buttons = QHBoxLayout()
         installed_buttons.setSpacing(8)
@@ -683,7 +714,15 @@ class WineManagerDialog(QDialog):
         btn_refresh.clicked.connect(self.refresh_state)
         installed_buttons.addWidget(btn_refresh)
 
-        self.btn_delete_wine = QPushButton("删除选中的 Wine 版本")
+        self.btn_default_wine = QPushButton("设为默认")
+        self.btn_default_wine.setObjectName("btnDefault")
+        self.btn_default_wine.setToolTip(
+            "新建容器时自动选中这个 Wine 版本")
+        self.btn_default_wine.setEnabled(False)
+        self.btn_default_wine.clicked.connect(self.set_default_selected)
+        installed_buttons.addWidget(self.btn_default_wine)
+
+        self.btn_delete_wine = QPushButton("删除选中")
         self.btn_delete_wine.setObjectName("btnDanger")
         self.btn_delete_wine.setEnabled(False)
         self.btn_delete_wine.clicked.connect(self.delete_selected)
@@ -752,6 +791,7 @@ class WineManagerDialog(QDialog):
 
     def refresh_installed(self):
         """Rebuild the installed list, including the system Wine entry."""
+        default_path = self.manager.default_wine().get("wine_path") or ""
         self.installed_table.blockSignals(True)
         try:
             self.installed_table.setRowCount(0)
@@ -759,30 +799,63 @@ class WineManagerDialog(QDialog):
             if system["exists"]:
                 self._add_installed_row(
                     "系统 Wine", system["version"] or "未知", system["path"],
-                    {"kind": "system", **system})
+                    {"kind": "system", **system},
+                    same_wine(system["path"], default_path))
             for runner in self.manager.installed():
                 self._add_installed_row(
                     runner["label"], runner["version"] or "未知",
-                    runner["wine_path"], {"kind": "runner", **runner})
+                    runner["wine_path"], {"kind": "runner", **runner},
+                    same_wine(runner["wine_path"], default_path))
         finally:
             self.installed_table.blockSignals(False)
-        self._update_delete_button()
+        self._update_row_buttons()
 
     def _add_installed_row(self, name: str, version: str, path: str,
-                           payload: dict):
+                           payload: dict, is_default: bool = False):
         row = self.installed_table.rowCount()
         self.installed_table.insertRow(row)
         name_item = QTableWidgetItem(name)
         name_item.setData(Qt.UserRole, payload)
+        name_item.setToolTip(path)
         self.installed_table.setItem(row, 0, name_item)
         self.installed_table.setItem(row, 1, QTableWidgetItem(version))
+        default_item = QTableWidgetItem("默认" if is_default else "")
+        default_item.setTextAlignment(Qt.AlignCenter)
+        default_item.setToolTip(
+            "新建容器时自动选中" if is_default else "不是默认版本")
+        self.installed_table.setItem(row, 2, default_item)
         path_item = QTableWidgetItem(path)
         path_item.setToolTip(path)
-        self.installed_table.setItem(row, 2, path_item)
+        self.installed_table.setItem(row, 3, path_item)
 
-    def _update_delete_button(self):
-        self.btn_delete_wine.setEnabled(
-            self.installed_table.currentRow() >= 0)
+    def _selected_payload(self) -> dict:
+        row = self.installed_table.currentRow()
+        if row < 0:
+            return {}
+        item = self.installed_table.item(row, 0)
+        return item.data(Qt.UserRole) if item else {}
+
+    def _update_row_buttons(self):
+        payload = self._selected_payload()
+        selected = bool(payload)
+        self.btn_delete_wine.setEnabled(selected)
+        wine_path = payload.get("wine_path") or payload.get("path") or ""
+        self.btn_default_wine.setEnabled(
+            selected and not self.manager.is_default(wine_path))
+
+    def set_default_selected(self):
+        """Make the selected Wine the one new bottles start from."""
+        payload = self._selected_payload()
+        if not payload:
+            return
+        wine_path = payload.get("wine_path") or payload.get("path") or ""
+        ok, message = self.manager.set_default(wine_path)
+        if not ok:
+            QMessageBox.warning(self, "设为默认失败", message)
+            return
+        self.changed = True
+        self.status.setText(message)
+        self.refresh_state()
 
     def _bottles_using(self, wine_path: str) -> list:
         """Names of bottles whose saved Wine resolves to ``wine_path``."""
@@ -809,11 +882,7 @@ class WineManagerDialog(QDialog):
         return f"{value:.1f} GB"
 
     def delete_selected(self):
-        row = self.installed_table.currentRow()
-        if row < 0:
-            return
-        item = self.installed_table.item(row, 0)
-        payload = item.data(Qt.UserRole) if item else None
+        payload = self._selected_payload()
         if not payload:
             return
         if payload.get("kind") == "system":
@@ -889,6 +958,11 @@ class WineManagerDialog(QDialog):
                       "再把容器切换过去，然后删除系统 Wine。")
                 return
             target = runners[0]
+            # Prefer the default Wine when it is a downloaded runner, so the
+            # bottles end up on the version the user actually wants.
+            default = self.manager.default_wine()
+            if default.get("wine_path") and default.get("id") != "system":
+                target = default
             target_label = (f"{target['label']} "
                             f"{target.get('version') or ''}").strip()
             switch = QMessageBox.question(
@@ -928,9 +1002,11 @@ class WineManagerDialog(QDialog):
         if installed:
             labels = ", ".join(
                 f"{item['version'] or '已安装'}" for item in installed)
-            text += f"\n已安装：{labels}。再次安装会覆盖同名版本。"
+            text += (f"\n已安装：{labels}。安装更新版本会删除被取代的旧版本，"
+                     "并把使用旧版本的容器切换到新版本；同名版本会被覆盖。")
             self.btn_install.setText("重新安装")
         else:
+            text += "\n安装完成后可在上方列表里「设为默认」，新建容器会自动使用它。"
             self.btn_install.setText("安装")
         self.description.setText(text)
 
@@ -1045,7 +1121,9 @@ class WineUpdateDialog(QDialog):
         info.setWordWrap(True)
         layout.addWidget(info)
 
-        hint = QLabel("更新会重新下载并覆盖对应版本，容器里已保存的 Wine 选择不变。")
+        hint = QLabel(
+            "更新会下载新版本，删除被取代的旧版本目录，"
+            "并把使用旧版本的容器自动切换到新版本。")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -1113,6 +1191,7 @@ class WineUpdateDialog(QDialog):
 
             def run(self):
                 failed = []
+                done = []
                 completed = 0
                 total = len(self._updates)
                 for index, update in enumerate(self._updates):
@@ -1127,14 +1206,15 @@ class WineUpdateDialog(QDialog):
                         overall = int((index * 100 + value) / total)
                         self.progress.emit(overall, message or "")
 
-                    ok, error = self._manager.install(
+                    ok, message = self._manager.install(
                         update["id"], on_progress, self._cancel_event)
                     if ok:
                         completed += 1
+                        done.append(message)
                     elif self._cancel_event.is_set():
                         break
                     else:
-                        failed.append(f"{update['label']}: {error[:80]}")
+                        failed.append(f"{update['label']}: {message[:80]}")
 
                 if self._cancel_event.is_set():
                     self.finished_sig.emit(
@@ -1143,7 +1223,12 @@ class WineUpdateDialog(QDialog):
                     self.finished_sig.emit(
                         completed > 0, "部分更新失败：" + "；".join(failed))
                 else:
-                    self.finished_sig.emit(True, "Wine 运行时更新完成")
+                    # install() reports which old versions were removed and
+                    # how many bottles were switched over.
+                    detail = "；".join(item for item in done if item)
+                    self.finished_sig.emit(
+                        True, "Wine 运行时更新完成"
+                        + (f"：{detail}" if detail else ""))
 
         self._thread = UpdateThread(
             self.manager, updates, self._cancel_event)
@@ -1215,9 +1300,15 @@ class TaskManagerDialog(QDialog):
         self.process_table.setHorizontalHeaderLabels([
             "进程名称", "PID", "CPU %", "内存 %", "状态", "用户"
         ])
-        self.process_table.horizontalHeader().setStretchLastSection(True)
-        self.process_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.process_table.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        header = self.process_table.horizontalHeader()
+        header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        header.setMinimumSectionSize(56)
+        # The name column takes whatever the numbers leave over: at its
+        # content width "容器会话（flatpak 沙箱）" was elided to "容器会话…".
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        for column in range(1, 5):
+            header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
+        header.setStretchLastSection(True)
         self.process_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.process_table.setSelectionMode(QTableWidget.SingleSelection)
         self.process_table.setAlternatingRowColors(True)
@@ -1281,7 +1372,19 @@ class TaskManagerDialog(QDialog):
                 self.process_table.insertRow(row)
 
                 name = proc["name"][:40] if len(proc["name"]) > 40 else proc["name"]
-                self.process_table.setItem(row, 0, QTableWidgetItem(name))
+                name_item = QTableWidgetItem(name)
+                # Rows that a SIGKILL cannot fix: the synthetic "container
+                # session" row, and a game that already exited but was never
+                # reaped (its black window only goes away with the session).
+                kind = ""
+                if proc.get("session"):
+                    kind = "session"
+                elif proc.get("zombie"):
+                    kind = "zombie"
+                name_item.setData(Qt.UserRole, kind)
+                name_item.setToolTip(
+                    f"{proc['name']}\n{proc.get('exe_path', '')}".strip())
+                self.process_table.setItem(row, 0, name_item)
                 self.process_table.setItem(row, 1, QTableWidgetItem(proc["pid"]))
                 self.process_table.setItem(row, 2, QTableWidgetItem(proc["cpu"]))
                 self.process_table.setItem(row, 3, QTableWidgetItem(proc["memory"]))
@@ -1308,7 +1411,24 @@ class TaskManagerDialog(QDialog):
             return
 
         pid = self.process_table.item(row, 1).text()
-        name = self.process_table.item(row, 0).text()
+        name_item = self.process_table.item(row, 0)
+        name = name_item.text()
+
+        kind = name_item.data(Qt.UserRole)
+        if kind:
+            message = (
+                "这个进程已经结束、只是没被回收，黑屏窗口属于容器会话。"
+                if kind == "zombie" else
+                "这会关闭该容器里的 Wine 会话（包括残留的黑屏窗口）"
+                "和其中所有程序。")
+            reply = QMessageBox.warning(
+                self, "结束容器会话", message + "\n确定继续吗？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if reply == QMessageBox.Yes:
+                self.wine.kill(self.bottle_path)
+                self.status_label.setText("已结束容器会话")
+                self.refresh_processes()
+            return
 
         reply = QMessageBox.warning(
             self, "结束进程",

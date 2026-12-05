@@ -136,6 +136,25 @@ class Config:
         return self.get("wine_path", self._find_wine())
 
     @property
+    def default_wine_path(self) -> str:
+        """Wine the user picked as the default for new bottles.
+
+        Empty until one is chosen: ``WineRuntimeManager.default_wine`` turns
+        that into "the first Wine installed, else the system Wine", so the
+        fallback never has to be stored.
+        """
+        return self.get("default_wine_path", "") or ""
+
+    def set_default_wine(self, path: str):
+        """Remember which Wine new bottles should start from."""
+        self.set("default_wine_path", path or "")
+
+    def clear_default_wine(self, path: str = None):
+        """Forget the default (or just the one being removed)."""
+        if path is None or self.default_wine_path == path:
+            self.set("default_wine_path", "")
+
+    @property
     def wine_arch(self) -> str:
         return self.get("wine_arch", "win64")
 

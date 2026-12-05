@@ -10,15 +10,23 @@ D3D game, the sandbox's newer Mesa makes it work without touching the
 system packages.
 """
 
+import hashlib
 import json
 import os
 import shlex
 import shutil
+import signal
+import socket
+import stat
 import subprocess
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 APP_ID = "io.github.zuimeideshijie.WinBridgeRuntime"
+# A server socket directory younger than this may still belong to a wineserver
+# that is starting up, so it is never pruned.
+STALE_SERVER_AGE = 3.0
 # Extensions that carry the sandbox's Mesa. They are deployed by flatpak
 # next to the runtime, and their `files/lib` is what Wine needs to see.
 GL_EXTENSIONS = ("org.freedesktop.Platform.GL.default",
@@ -36,6 +44,55 @@ def _run(argv: List[str], timeout: int = 20) -> subprocess.CompletedProcess:
                               timeout=timeout)
     except Exception:
         return subprocess.CompletedProcess(argv, 1, "", "")
+
+
+def running_instances(app_id: str = APP_ID) -> List[int]:
+    """Host PIDs of the live sandbox instances of one app."""
+    flatpak = _flatpak()
+    if not flatpak:
+        return []
+    result = _run([flatpak, "ps", f"--app={app_id}", "--columns=pid"])
+    pids: List[int] = []
+    for line in result.stdout.splitlines():
+        line = line.strip()
+        if line.isdigit():
+            pids.append(int(line))
+    return pids
+
+
+def _carries_prefix(pid: int, prefix: str) -> bool:
+    """Does this process' own command line export that WINEPREFIX?
+
+    The instance wrapper is started as `bash -c 'export WINEPREFIX=…; …'`,
+    so the prefix is in /proc/<pid>/cmdline even though the wrapper's
+    environment is not readable from the host.
+    """
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode(
+            "utf-8", "ignore")
+    except OSError:
+        return False
+    return prefix in cmdline
+
+
+def instance_pids_for_prefix(prefix: str,
+                            app_id: str = APP_ID) -> List[int]:
+    """Sandbox instances that run one specific bottle.
+
+    `flatpak kill <app>` stops **every** instance of the sandbox app, i.e.
+    killing one container would also kill the games running in the others.
+    Each instance carries its own WINEPREFIX, so they can be told apart.
+    """
+    if not prefix:
+        return []
+    wanted = {str(prefix), os.path.realpath(prefix)}
+    found: List[int] = []
+    for pid in running_instances(app_id):
+        for candidate in wanted:
+            if candidate and _carries_prefix(pid, candidate):
+                found.append(pid)
+                break
+    return found
 
 
 _APPS_CACHE: Dict[str, Optional[bool]] = {}
@@ -123,6 +180,132 @@ def _wineserver_dir() -> Path:
     return path
 
 
+def _socket_alive(path: Path) -> bool:
+    """Is a Unix socket still served (the probe Wine itself uses)?"""
+    try:
+        if not stat.S_ISSOCK(os.stat(path).st_mode):
+            return False
+    except OSError:
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(1.0)
+            probe.connect(str(path))
+        return True
+    except OSError:
+        return False
+
+
+def prune_stale_server_dirs(root: Path = None,
+                            min_age: float = STALE_SERVER_AGE) -> List[str]:
+    """Drop `/tmp/.wine-<uid>/server-*` dirs whose wineserver is gone.
+
+    A killed sandbox cannot clean up after itself, and a leftover directory
+    makes the next sandboxed Wine mis-handle the prefix: winecfg shows up
+    for a few seconds and then disappears, or two wineservers end up fighting
+    over the same registry (which is what left the tool "没有响应"). A directory
+    is stale when it has no socket at all, or its socket refuses connections;
+    anything younger than `min_age` is left alone so a server that is still
+    starting up keeps its socket.
+
+    Returns the names of the directories removed.
+    """
+    root = Path(root) if root is not None else _wineserver_dir()
+    now = time.time()
+    removed: List[str] = []
+    try:
+        entries = sorted(p for p in root.iterdir()
+                         if p.is_dir() and p.name.startswith("server-"))
+    except OSError:
+        return removed
+    for entry in entries:
+        try:
+            if now - entry.stat().st_mtime < min_age:
+                continue
+        except OSError:
+            continue
+        socket_path = entry / "socket"
+        if socket_path.exists() and _socket_alive(socket_path):
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
+        if not entry.exists():
+            removed.append(entry.name)
+    return removed
+
+
+# Rewritten ICD manifests live in the user data dir: the sandbox mounts $HOME,
+# so anything written there is visible inside at the same absolute path.
+ICD_DIR = (Path.home() / ".local" / "share" / "winbridge"
+           / "sandbox-runtime" / "icd.d")
+
+
+def rewrite_icd(source: Path, library_root: Path,
+                out_dir: Path = None) -> Optional[Path]:
+    """Copy one Vulkan ICD manifest with `library_path` pointing at the mount.
+
+    The manifests shipped inside a GL extension name the driver by the path
+    flatpak would deploy it to (`/usr/lib/<triplet>/GL/default/lib/…`).
+    WinBridge bind-mounts the extension's `files` directory instead, so those
+    paths do not exist in the sandbox and the loader drops every driver it
+    finds there. Only the 64-bit extension happens to be deployed by the
+    runtime itself, which is why 32-bit Wine processes were the ones failing:
+    DXVK/VKD3D then abort with "Failed to create Vulkan instance" and the
+    game never starts.
+
+    Returns the rewritten manifest, or None when it cannot be produced (the
+    caller then falls back to the original file).
+    """
+    try:
+        data = json.loads(Path(source).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    icd = data.get("ICD")
+    if not isinstance(icd, dict):
+        return None
+    library = Path(str(icd.get("library_path") or ""))
+    if not library.name:
+        return None
+    target = Path(library_root) / "lib" / library.name
+    if not target.is_file():
+        return None
+    icd["library_path"] = str(target)
+    text = json.dumps(data, ensure_ascii=False, indent=1,
+                      sort_keys=True) + "\n"
+    digest = hashlib.sha1(f"{source}\n{text}".encode("utf-8")).hexdigest()[:16]
+    out_dir = Path(out_dir) if out_dir is not None else ICD_DIR
+    out = out_dir / f"{digest}.json"
+    try:
+        if out.is_file() and out.read_text(encoding="utf-8") == text:
+            return out
+        out_dir.mkdir(parents=True, exist_ok=True)
+        temp = out.with_name(out.name + ".tmp")
+        temp.write_text(text, encoding="utf-8")
+        os.replace(temp, out)
+    except OSError:
+        return None
+    return out
+
+
+def prune_icd_dir(out_dir: Path = None, keep=None) -> int:
+    """Delete rewritten manifests that are no longer produced."""
+    out_dir = Path(out_dir) if out_dir is not None else ICD_DIR
+    keep = {str(Path(p)) for p in (keep or [])}
+    removed = 0
+    try:
+        entries = list(out_dir.glob("*.json"))
+    except OSError:
+        return 0
+    for entry in entries:
+        if str(entry) in keep:
+            continue
+        try:
+            entry.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def _graphics_env() -> Dict[str, str]:
     """Environment that points Mesa at the sandbox's own drivers."""
     dri_dirs: List[str] = []
@@ -136,8 +319,15 @@ def _graphics_env() -> Dict[str, str]:
             if lib.is_dir():
                 lib_dirs.append(str(lib))
             icd_dir = lib / "vulkan" / "icd.d"
-            if icd_dir.is_dir():
-                icds.extend(str(p) for p in sorted(icd_dir.glob("*.json")))
+            if not icd_dir.is_dir():
+                continue
+            for source in sorted(icd_dir.glob("*.json")):
+                # A manifest the sandbox cannot resolve would silently drop
+                # that driver, so fall back to the original only as a last
+                # resort (the 64-bit one is deployed by flatpak anyway).
+                rewritten = rewrite_icd(source, files)
+                icds.append(str(rewritten or source))
+    prune_icd_dir(keep=icds)
     env: Dict[str, str] = {}
     if dri_dirs:
         env["LIBGL_DRIVERS_PATH"] = ":".join(dri_dirs)
@@ -162,8 +352,11 @@ class SandboxRuntime:
         args = ["--filesystem=home"]
         # Share the wineserver socket dir, not the whole /tmp: one wineserver
         # per prefix is what keeps a second sandboxed launch from deadlocking
-        # on the registry/prefix the first one holds.
-        args.append(f"--filesystem={_wineserver_dir()}")
+        # on the registry/prefix the first one holds. A dir left behind by a
+        # killed sandbox is removed first — see prune_stale_server_dirs().
+        server_dir = _wineserver_dir()
+        prune_stale_server_dirs(server_dir)
+        args.append(f"--filesystem={server_dir}")
         root = wine_root(wine_path)
         if root is not None:
             args.append(f"--filesystem={root}:ro")
@@ -216,8 +409,18 @@ class SandboxRuntime:
         merged.setdefault("WINEDEBUG", "-all")
         return merged
 
-    def kill(self, timeout: int = 10):
-        """Terminate every process of this sandbox app."""
+    def kill(self, timeout: int = 10, bottle_path: str = None):
+        """Terminate this bottle's sandbox session.
+
+        With a prefix, only the instances running it are killed; without one
+        (or when none is found) every instance of the sandbox app is stopped
+        so a leaked session cannot survive.
+        """
+        if bottle_path:
+            killed = self._kill_instances(
+                instance_pids_for_prefix(bottle_path, self.app_id))
+            if killed:
+                return
         flatpak = _flatpak()
         if not flatpak:
             return
@@ -226,6 +429,16 @@ class SandboxRuntime:
                            capture_output=True, timeout=timeout)
         except Exception:
             pass
+
+    @staticmethod
+    def _kill_instances(pids: List[int]) -> bool:
+        """SIGKILL instance wrappers; their PID namespace dies with them."""
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        return bool(pids)
 
 
 # prefix path -> (mtime, SandboxRuntime or None)

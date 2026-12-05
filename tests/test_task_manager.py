@@ -107,5 +107,153 @@ class TaskManagerSelectionTests(unittest.TestCase):
         self.assertEqual(self.fake.queried[-1], "/tmp/bottle")
 
 
+class ProcessListingTests(unittest.TestCase):
+    """The task manager must not go blind when a game dies badly."""
+
+    PS_HEADER = "USER PID %CPU %MEM VSZ RSS TTY STAT START TIME COMMAND"
+    PREFIX = "/home/me/.local/share/winbridge/bottles/\u5e73\u8861\u7403"
+
+    def setUp(self):
+        self.wine = Wine("/usr/bin/wine")
+
+    def listing(self, lines, env_prefixes=None, parent_prefixes=None,
+                session=None):
+        """Run list_processes against a canned `ps aux` output."""
+        from unittest import mock
+        import subprocess as sp
+        env_prefixes = env_prefixes or {}
+        parent_prefixes = parent_prefixes or {}
+        output = "\n".join([self.PS_HEADER, *lines])
+        completed = sp.CompletedProcess(["ps"], 0, output, "")
+        with mock.patch("winbridge.core.wine.subprocess.run",
+                        return_value=completed), \
+             mock.patch.object(Wine, "_process_prefix",
+                               staticmethod(lambda pid: env_prefixes.get(
+                                   str(pid), ""))), \
+             mock.patch.object(Wine, "_parent_prefix",
+                               staticmethod(lambda pid: parent_prefixes.get(
+                                   str(pid), ""))), \
+             mock.patch.object(Wine, "_session_entry",
+                               return_value=session or {}):
+            return self.wine.list_processes(self.PREFIX)
+
+    def test_an_unreaped_game_is_still_listed(self):
+        """A zombie has no environ left; its parent says which bottle it is."""
+        line = ("me 300 0.0 0.0 1000 200 ? Z 07:33 0:00 "
+                "[Player.exe] <defunct>")
+        processes = self.listing([line], parent_prefixes={"300": self.PREFIX})
+
+        self.assertEqual(len(processes), 1)
+        self.assertEqual(processes[0]["name"], "Player.exe")
+        self.assertEqual(processes[0]["status"], "已退出（未回收）")
+        self.assertTrue(processes[0]["zombie"])
+
+    def test_a_live_process_of_this_bottle_is_listed(self):
+        line = ("me 400 12.0 1.0 2000 900 ? Sl 07:40 0:12 "
+                f"{self.PREFIX}/drive_c/Games/Player.exe")
+        processes = self.listing([line], env_prefixes={"400": self.PREFIX})
+
+        self.assertEqual([p["pid"] for p in processes], ["400"])
+        self.assertEqual(processes[0]["status"], "睡眠")
+        self.assertFalse(processes[0]["zombie"])
+
+    def test_another_bottle_is_not_listed(self):
+        line = ("me 500 1.0 1.0 2000 900 ? S 07:40 0:01 "
+                "/home/me/other/prefix/drive_c/Game.exe")
+        processes = self.listing([line], env_prefixes={"500": "/other"})
+        self.assertEqual(processes, [])
+
+    def test_a_leaked_session_shows_up_when_nothing_else_does(self):
+        """Only wineserver and the Wine desktop left: still one killable row."""
+        session = {"pid": "900", "name": "容器会话（flatpak 沙箱）",
+                   "cpu": "0.0", "memory": "0.0", "status": "会话",
+                   "user": "me", "exe_path": self.PREFIX,
+                   "start_time": "", "session": True}
+        processes = self.listing([], session=session)
+        self.assertEqual([p["name"] for p in processes],
+                         ["容器会话（flatpak 沙箱）"])
+        self.assertTrue(processes[0]["session"])
+
+    def test_wine_internals_never_take_the_session_slot(self):
+        line = ("me 600 0.0 0.0 1000 100 ? S 07:40 0:00 "
+                "C:\\\\windows\\\\system32\\\\services.exe")
+        processes = self.listing([line], env_prefixes={"600": self.PREFIX},
+                                 session={"pid": "1", "name": "会话"})
+        self.assertEqual([p["name"] for p in processes], ["会话"])
+
+
+class ZombieAncestryTests(unittest.TestCase):
+    """Real /proc check: an unreaped process belongs to its session's bottle."""
+
+    def test_a_zombie_under_the_session_is_attributed(self):
+        import subprocess
+        import time
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "bottles" / "game"
+            prefix.mkdir(parents=True)
+            exe = Path(tmp) / "Player.exe"
+            exe.write_text("#!/bin/sh\nexit 0\n")
+            exe.chmod(0o755)
+
+            # A holder that starts the game and never waits for it, so the
+            # game stays a zombie with an unreadable environment.
+            holder = subprocess.Popen(
+                ["python3", "-c",
+                 f"import subprocess, time; "
+                 f"subprocess.Popen(['{exe}']); time.sleep(30)"])
+            self.addCleanup(holder.kill)
+            time.sleep(1.5)
+
+            wine = Wine("/usr/bin/wine")
+            with mock.patch.object(Wine, "_session_pids",
+                                   return_value=[holder.pid]), \
+                 mock.patch.object(Wine, "_process_prefix",
+                                   return_value=""):
+                processes = wine.list_processes(str(prefix))
+
+            zombies = [item for item in processes if item.get("zombie")]
+            self.assertEqual([item["name"] for item in zombies],
+                             ["Player.exe"])
+            self.assertEqual(zombies[0]["status"], "已退出（未回收）")
+
+
+class SessionKillTests(unittest.TestCase):
+    """Ending one container must not kill the sandboxes of the others."""
+
+    def test_only_the_instances_of_this_prefix_are_signalled(self):
+        from unittest import mock
+        from winbridge.core import sandbox
+
+        app_id = "io.github.zuimeideshijie.WinBridgeRuntime"
+        runtime = sandbox.SandboxRuntime(app_id)
+        with mock.patch.object(sandbox, "running_instances",
+                               return_value=[10, 20, 30]), \
+             mock.patch.object(sandbox, "_carries_prefix",
+                               side_effect=lambda pid, prefix: pid == 20), \
+             mock.patch.object(sandbox.os, "kill") as kill:
+            runtime.kill(bottle_path="/prefix/b")
+
+        kill.assert_called_once_with(20, sandbox.signal.SIGKILL)
+
+    def test_falls_back_to_killing_the_app_when_unknown(self):
+        from unittest import mock
+        from winbridge.core import sandbox
+
+        app_id = "io.github.zuimeideshijie.WinBridgeRuntime"
+        runtime = sandbox.SandboxRuntime(app_id)
+        with mock.patch.object(sandbox, "running_instances",
+                               return_value=[]), \
+             mock.patch.object(sandbox, "_flatpak",
+                               return_value="/usr/bin/flatpak"), \
+             mock.patch.object(sandbox.subprocess, "run") as run:
+            runtime.kill(bottle_path="/prefix/missing")
+
+        self.assertEqual(run.call_args_list[0][0][0][:3],
+                         ["/usr/bin/flatpak", "kill",
+                          "io.github.zuimeideshijie.WinBridgeRuntime"])
+
+
 if __name__ == "__main__":
     unittest.main()

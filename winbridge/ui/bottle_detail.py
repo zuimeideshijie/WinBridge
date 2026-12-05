@@ -30,7 +30,8 @@ from ..core.config import Config
 from ..core.download import ComponentManager
 from ..core.sandbox import app_installed
 from ..core.theme import ThemeManager
-from .dialogs import CreateBottleDialog, FirstRunDialog, TaskManagerDialog
+from .dialogs import (CreateBottleDialog, FirstRunDialog, TaskManagerDialog,
+                      same_wine)
 
 
 class _RegistryLoadThread(QThread):
@@ -2100,14 +2101,20 @@ class BottleDetailWidget(QWidget):
         self.wine_combo.blockSignals(True)
         try:
             self.wine_combo.clear()
+            manager = WineRuntimeManager(self.config)
+            default_path = manager.default_wine().get("wine_path") or ""
             if not hasattr(self, "_system_wine_label"):
                 self._system_wine_label = Wine(self.config.wine_path).version
-            self.wine_combo.addItem(
-                f"系统默认 Wine（{self._system_wine_label}）", "")
-            for runner in WineRuntimeManager(self.config).installed():
+            system_label = f"系统默认 Wine（{self._system_wine_label}）"
+            if same_wine(self.config.wine_path, default_path):
+                system_label += " · 默认"
+            self.wine_combo.addItem(system_label, "")
+            for runner in manager.installed():
                 suffix = f" {runner['version']}" if runner["version"] else ""
-                self.wine_combo.addItem(
-                    f"{runner['label']}{suffix}", runner["wine_path"])
+                label = f"{runner['label']}{suffix}"
+                if same_wine(runner["wine_path"], default_path):
+                    label += " · 默认"
+                self.wine_combo.addItem(label, runner["wine_path"])
             index = self.wine_combo.findData(select_path or "")
             self.wine_combo.setCurrentIndex(index if index >= 0 else 0)
         finally:

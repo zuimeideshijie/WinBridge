@@ -517,7 +517,10 @@ class MainWindow(QMainWindow):
             name = current.data(Qt.UserRole)
             bottle = self.bottle_manager.get_bottle(name)
             if bottle:
-                self.wine.run(str(bottle.path), "winecfg", wait=False)
+                # The bottle's own runner, never the global default: a second
+                # Wine version on the same prefix starts a second wineserver,
+                # and a sandboxed bottle then hangs waiting for it.
+                bottle.wine.run(str(bottle.path), "winecfg", wait=False)
                 self.status_bar.showMessage(f"已打开 winecfg: {name}")
 
     def open_regedit(self):
@@ -527,7 +530,7 @@ class MainWindow(QMainWindow):
             name = current.data(Qt.UserRole)
             bottle = self.bottle_manager.get_bottle(name)
             if bottle:
-                self.wine.run(str(bottle.path), "regedit", wait=False)
+                bottle.wine.run(str(bottle.path), "regedit", wait=False)
                 self.status_bar.showMessage(f"已打开 regedit: {name}")
 
     def kill_wine(self):
@@ -896,7 +899,7 @@ class MainWindow(QMainWindow):
         title.setAlignment(Qt.AlignCenter)
         layout.addWidget(title)
 
-        version = QLabel("版本 1.3.4 · Wine 容器管理器")
+        version = QLabel("版本 1.3.5 · Wine 容器管理器")
         version.setObjectName("muted")
         version.setAlignment(Qt.AlignCenter)
         layout.addWidget(version)
@@ -999,5 +1002,8 @@ class MainWindow(QMainWindow):
         dialog = WineUpdateDialog(self.config, updates, self)
         dialog.exec_()
         if dialog.changed:
+            # Updating replaces the old runner directory and repoints every
+            # bottle that used it, so the sidebar has to be rebuilt too.
+            self.load_bottles()
             self.detail_page.refresh_wine_versions()
             self.status_bar.showMessage("Wine 运行时已更新")

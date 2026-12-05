@@ -1,5 +1,6 @@
 """Wine integration utilities."""
 
+import getpass
 import os
 import re
 import shlex
@@ -234,13 +235,13 @@ class Wine:
                 # Still alive — force-kill the wineserver for this prefix
                 if runtime is not None:
                     # A sandboxed wineserver lives in another PID namespace,
-                    # so the host cannot signal it: drop the whole app.
-                    runtime.kill()
+                    # so the host cannot signal it: drop that instance.
+                    runtime.kill(bottle_path=bottle_path)
                 else:
                     self._force_kill_wineserver(bottle_path)
         except subprocess.TimeoutExpired:
             if runtime is not None:
-                runtime.kill()
+                runtime.kill(bottle_path=bottle_path)
             else:
                 self._force_kill_wineserver(bottle_path)
         except Exception:
@@ -583,6 +584,77 @@ class Wine:
         return ""
 
     @staticmethod
+    def _parent_prefix(pid: str, levels: int = 3) -> str:
+        """WINEPREFIX of an ancestor process.
+
+        A zombie has no environment left, but the wineserver or the sandbox
+        wrapper that spawned it still carries WINEPREFIX — that is how a
+        half-dead game can still be attributed to its own bottle.
+        """
+        current = str(pid)
+        for _ in range(levels):
+            try:
+                stat = Path(f"/proc/{current}/stat").read_text(
+                    encoding="utf-8", errors="replace")
+                # comm may contain spaces/parentheses, so parse from the
+                # last ')': the fields after it are state, ppid, …
+                ppid = stat.rsplit(")", 1)[1].split()[1]
+            except (OSError, IndexError):
+                return ""
+            prefix = Wine._process_prefix(ppid)
+            if prefix:
+                return prefix
+            current = ppid
+        return ""
+
+    def _session_pids(self, bottle_path: str) -> list:
+        """PIDs that own this bottle's Wine session.
+
+        The wineserver for host bottles, plus the sandbox instances for
+        flatpak ones: a process whose own environment is unreadable (a
+        zombie, or anything inside the sandbox wrapper) is attributed to the
+        bottle through its ancestors.
+        """
+        pids = self._find_wineserver_pids(bottle_path)
+        runtime = self._sandbox(bottle_path)
+        if runtime is not None:
+            from .sandbox import instance_pids_for_prefix
+            pids = list(dict.fromkeys(
+                pids + instance_pids_for_prefix(bottle_path, runtime.app_id)))
+        return pids
+
+    @staticmethod
+    def _ancestor_pids(pid: str, levels: int = 6) -> list:
+        """PIDs this process was started under, nearest ancestor first."""
+        chain: list = []
+        current = str(pid)
+        for _ in range(levels):
+            try:
+                stat = Path(f"/proc/{current}/stat").read_text(
+                    encoding="utf-8", errors="replace")
+                # comm may contain spaces/parentheses, so parse from the
+                # last ')': the fields after it are state, ppid, …
+                parent = stat.rsplit(")", 1)[1].split()[1]
+            except (OSError, IndexError):
+                break
+            if parent in ("0", "1") or parent in chain:
+                break
+            chain.append(parent)
+            current = parent
+        return chain
+
+    @staticmethod
+    def _process_status(stat: str) -> str:
+        """Readable state for the task manager's 状态 column."""
+        labels = {
+            "R": "运行中", "S": "睡眠", "D": "等待中", "Z": "已退出（未回收）",
+            "T": "已停止", "t": "已停止", "I": "空闲", "X": "已退出",
+        }
+        if not stat:
+            return ""
+        return labels.get(stat[0], stat)
+
+    @staticmethod
     def _process_name(argv: list) -> str:
         """User-facing program name for one ``ps`` command line."""
         for arg in argv:
@@ -616,6 +688,7 @@ class Wine:
             except OSError:
                 wanted_prefix = str(bottle_path)
 
+        session_pids = None
         try:
             result = subprocess.run(
                 ["ps", "aux", "--sort=-%cpu"],
@@ -647,6 +720,9 @@ class Wine:
                              "flatpak-session-helper"):
                     continue
                 name = self._process_name(argv)
+                # ps prints an unreaped process as "[name.exe] <defunct>".
+                if name.startswith("[") and name.endswith("]"):
+                    name = name[1:-1]
                 lowered = name.lower()
                 if not name or lowered in internal:
                     continue
@@ -655,6 +731,18 @@ class Wine:
 
                 if wanted_prefix:
                     prefix = self._process_prefix(pid)
+                    if not prefix and stat.startswith("Z"):
+                        # A zombie has no environment left. Its own parent
+                        # may be unreadable too (everything inside the
+                        # sandbox is), so fall back to "is it running under
+                        # this bottle's session?".
+                        prefix = self._parent_prefix(pid)
+                        if not prefix:
+                            if session_pids is None:
+                                session_pids = self._session_pids(bottle_path)
+                            if set(self._ancestor_pids(pid)) & {
+                                    str(value) for value in session_pids}:
+                                prefix = wanted_prefix
                     if prefix:
                         if os.path.realpath(prefix) != wanted_prefix:
                             continue
@@ -663,17 +751,53 @@ class Wine:
 
                 processes.append({
                     "pid": pid,
+                    "zombie": stat.startswith("Z"),
                     "cpu": cpu,
                     "memory": mem,
                     "name": name,
                     "exe_path": cmd,
                     "user": user,
-                    "status": stat,
+                    "status": self._process_status(stat),
                     "start_time": start,
                 })
+            if bottle_path and not processes:
+                session = self._session_entry(bottle_path)
+                if session:
+                    processes.append(session)
             return processes
         except Exception:
             return []
+
+    def _session_entry(self, bottle_path: str) -> dict:
+        """A row for a container session that has no visible program left.
+
+        When a game dies inside the sandbox, Wine's desktop window stays on
+        screen black and "没有响应" while only the sandbox instance and the
+        wineserver are left. The task manager used to answer "进程数: 0" for
+        that state, so the user had nothing to end; this row makes the leaked
+        session killable.
+        """
+        runtime = self._sandbox(bottle_path)
+        pids = self._session_pids(bottle_path)
+        if not pids:
+            return {}
+        # Short enough for the name column; the tooltip carries the prefix.
+        name = "容器会话（沙箱）" if runtime is not None else "容器会话（桌面）"
+        try:
+            user_name = getpass.getuser()
+        except OSError:
+            user_name = ""
+        return {
+            "pid": str(pids[0]),
+            "cpu": "0.0",
+            "memory": "0.0",
+            "name": name,
+            "exe_path": str(bottle_path),
+            "user": user_name,
+            "status": "会话",
+            "start_time": "",
+            "session": True,
+        }
 
     def kill_process(self, pid: str) -> bool:
         """Kill a process by PID (works for sandboxed ones too)."""
