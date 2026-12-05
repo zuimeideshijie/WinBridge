@@ -1,5 +1,37 @@
 # 更新日志
 
+## [1.3.8] - 2026-12-05
+
+### 新增
+
+- **「编译沙箱运行时」全自动，并默认走中科大镜像**：`build-sandbox-runtime.sh`
+  不再在缺东西时停手，而是一次装全
+  - 先看 flathub 源：没有就用**官方 `.flatpakrepo` 导入 GPG 密钥**再把地址换成
+    `https://mirrors.ustc.edu.cn/flathub`；已有但指向官方也换成镜像；已经是镜像
+    则不动。中科大不提供 `flathub.flatpakrepo`（实测 404），所以密钥必须先从
+    官方文件导入
+  - 换完立刻用 `flatpak remote-ls` 探测索引；镜像取不到就临时换回官方源完成本次
+    安装并说明原因；官方站也连不上时才退到「中科大 + 关闭签名校验」并明确告知
+  - 缺 `org.freedesktop.Platform` 时自动挑分支（优先 25.08/24.08/23.08/22.08）
+    装好，再自动补 `Compat.i386` 与 `GL32.default`；所有 install 都带
+    `--user --noninteractive -y`，不再需要人手动敲 flatpak install
+
+### 问题修复
+
+- **组件安装中途会话断开时给出原因与下一步**：日志里出现
+  `wine client error … recvmsg` 时，不再只回一段看不懂的输出，而是先说明
+  「Wine 会话在安装过程中断开了」，再按当前前缀状态指路：
+  `broken_prefix` → 去点「修复 32 位半边」，`no_wine32` → 「补齐 32 位支持」，
+  否则 → 结束容器会话后重试；原始输出仍然附在后面
+
+### 测试
+
+- 新增 `tests/test_sandbox_build_remote.py`（9 例）：缺源时先导密钥再切镜像、
+  官方源换镜像、已是镜像不动、镜像不可用回退官方、官方不可用退到无签名镜像、
+  运行时/扩展自动安装且带 `--user`、已装不重装、分支偏好
+- `tests/test_prefix32_prefetch.py` 增加 5 例 recvmsg 解释用例（共 29 例）
+- 全量 16 个测试模块通过
+
 ## [1.3.7] - 2026-12-05
 
 ### 新增

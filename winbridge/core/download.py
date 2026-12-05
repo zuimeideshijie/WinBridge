@@ -78,7 +78,7 @@ _SEGMENT_MIN_PIECE = 1 * 1024 * 1024
 def _open_url(url: str, timeout: int, method: str = None,
               headers: dict = None):
     """urlopen wrapper: MS hosts skip cert verification, others don't."""
-    request_headers = {"User-Agent": "WinBridge/1.3.7"}
+    request_headers = {"User-Agent": "WinBridge/1.3.8"}
     request_headers.update(headers or {})
     request = urllib.request.Request(url, headers=request_headers, method=method)
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
@@ -509,6 +509,10 @@ class ComponentManager:
     # on its own it looks like a broken component, not like a missing
     # half of the Wine installation.
     _32BIT_ERROR = re.compile(r"c0000135|syswow64.{0,4}ntdll", re.I)
+    # A client that lost its wineserver prints one line and exits; the install
+    # then looks like a plain failure with no reason attached.
+    _SESSION_ERROR = re.compile(
+        r"wine client error|recvmsg|wineserver.*(?:died|crash)", re.I)
 
     def _32bit_blocker(self, bottle_path: str) -> str:
         """Why 32-bit installers cannot run in this bottle ("" when fine).
@@ -723,11 +727,39 @@ class ComponentManager:
             return False, "已取消", {}, []
 
     def _explain_result(self, bottle_path: str, result: tuple) -> tuple:
-        """Same (ok, log, overrides, files), with c0000135 explained."""
+        """Same (ok, log, overrides, files), with the reason in front."""
         ok, log, overrides, files = result
-        if ok:
+        if ok or not log:
             return result
-        return False, self._explain_32bit(bottle_path, log), overrides, files
+
+        hints = []
+        if self._32BIT_ERROR.search(log):
+            blocker = self._32bit_blocker(bottle_path)
+            if blocker:
+                hints.append(blocker)
+        if self._SESSION_ERROR.search(log):
+            hints.append(self._session_hint(bottle_path))
+
+        if not hints:
+            return result
+        return (False, "\n\n".join(hints) + "\n\n原始输出：\n" + log,
+                overrides, files)
+
+    def _session_hint(self, bottle_path: str) -> str:
+        """Explain `wine client error … recvmsg` in terms of this bottle."""
+        state = self._wine_for_bottle(bottle_path).prefix_32bit_state(
+            bottle_path)
+        hint = ("Wine 会话在安装过程中断开了（日志里的 wine client error / "
+                "recvmsg 就是它），安装因此半途而废。常见原因：同一容器同时有"
+                "别的 Wine 会话在跑，或这个前缀的 32 位半边残缺。")
+        if state == "broken_prefix":
+            return (hint + "\n这个前缀的 syswow64 确实残缺：到容器「组件」页点"
+                    "「修复 32 位半边」，修好后再重新安装。")
+        if state == "no_wine32":
+            return (hint + "\n这个 Wine 不带 32 位组件：先点「补齐 32 位支持」"
+                    "（安装 wine32:i386）再重试。")
+        return (hint + "\n先结束容器会话（任务管理器 → 容器会话 → 结束），"
+                "确认没有程序在跑，再重新安装。")
 
     def uninstall(self, component_name: str, bottle_path: str,
                   files: List[str] = None, overrides: dict = None,

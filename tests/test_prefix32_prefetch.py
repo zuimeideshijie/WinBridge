@@ -316,5 +316,48 @@ class SandboxBuildTests(unittest.TestCase):
         self.assertIn("flatpak", message)
 
 
+class SessionFailureHintTests(unittest.TestCase):
+    """`wine client error … recvmsg` must come with a reason and a next step."""
+
+    RAW = ("wine client error:0: recvmsg: Connection reset by peer\n"
+           "处理中  wine: exit status 1")
+
+    def manager(self, state: str):
+        manager = ComponentManager(SimpleNamespace(
+            cache_dir=Path("/tmp/cache"), components_dir=Path("/tmp/components")))
+        manager._wine_for_bottle = lambda _path: SimpleNamespace(
+            prefix_32bit_state=lambda _b: state)
+        return manager
+
+    def explain(self, state: str, log: str = None):
+        return self.manager(state)._explain_result(
+            "/prefix", (False, log if log is not None else self.RAW, {}, []))
+
+    def test_broken_prefix_points_at_the_repair_button(self):
+        ok, log, _o, _f = self.explain("broken_prefix")
+        self.assertFalse(ok)
+        self.assertIn("recvmsg", log)
+        self.assertIn("会话在安装过程中断开", log)
+        self.assertIn("修复 32 位半边", log)
+        self.assertIn(self.RAW, log)   # the raw output is kept
+
+    def test_missing_wine32_points_at_the_install_button(self):
+        _ok, log, _o, _f = self.explain("no_wine32")
+        self.assertIn("补齐 32 位支持", log)
+
+    def test_healthy_prefix_points_at_ending_the_session(self):
+        _ok, log, _o, _f = self.explain("ok")
+        self.assertIn("结束容器会话", log)
+
+    def test_other_failures_are_left_untouched(self):
+        result = (False, "下载失败：连接超时", {}, [])
+        self.assertEqual(self.explain("ok", "下载失败：连接超时"), result)
+
+    def test_success_is_never_rewritten(self):
+        result = (True, self.RAW, {}, [])
+        self.assertEqual(self.manager("broken_prefix")._explain_result(
+            "/prefix", result), result)
+
+
 if __name__ == "__main__":
     unittest.main()
