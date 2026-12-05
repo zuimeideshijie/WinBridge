@@ -494,6 +494,28 @@ class Bottle:
             self._save_meta()
 
     @property
+    def declined_components(self) -> List[str]:
+        """Components the user already refused — the startup prompt is quiet."""
+        return list(self._meta.get("declined_components", []))
+
+    def decline_components(self, names):
+        """Remember that these components were offered and answered.
+
+        Answering the startup prompt either way counts: a half-finished
+        install must not turn into a dialog on every launch, which is what
+        made users click through it and blame the program for nagging.
+        """
+        merged = list(self.declined_components)
+        changed = False
+        for name in names:
+            if name not in merged:
+                merged.append(name)
+                changed = True
+        if changed:
+            self._meta["declined_components"] = merged
+            self._save_meta()
+
+    @property
     def component_records(self) -> Dict[str, Dict]:
         """What each component put into the container.
 

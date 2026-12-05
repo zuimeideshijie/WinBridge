@@ -1,5 +1,106 @@
 # 更新日志
 
+## [1.3.7] - 2026-12-05
+
+### 新增
+
+- **容器「组件」页会指出 32 位跑不起来的真正原因并给一键修复**：两种坑长得一模一样，
+  现在分开处理
+  - Wine 自身不带 i386 半边 → 「补齐 32 位支持」（装 wine32:i386）
+  - Wine 没问题、但**容器是在装 wine32 之前建的**（`syswow64` 只有几个文件）→
+    新增「修复 32 位半边」：结束容器会话 → 删掉残缺的 `syswow64` → `wineboot -u`
+    重建 → 用 `C:\windows\syswow64\cmd.exe` 真跑一次来验证；失败时说明
+    「建议新建容器」而不是继续含糊报错
+  - 判据：`Wine.prefix_32bit_state()`（`ok` / `broken_prefix` / `no_wine32` /
+    `win32` / `missing`），`syswow64` 少于 200 个文件或没有 `ntdll.dll` 即残缺
+- **新建容器立刻校验**：前缀建好后马上检查 32 位半边，不完整就在开始预装组件之前
+  告知原因与去处（组件页的哪个按钮），避免花十几分钟预装完才发现 32 位全废
+- **首次启动可选「编译沙箱运行时」**：欢迎框新增该选项（有 flatpak 且运行时未装时
+  默认勾上），点继续即在后台执行 `packaging/build-sandbox-runtime.sh`，状态栏逐行
+  显示脚本输出、可取消；「工具 → 编译沙箱运行时…」随时可再执行，没有 flatpak 时
+  直接说明怎么装
+- **首次启动的「下载组件文件」只下载、不安装、不要容器**：
+  - `ComponentManager.prefetch()` 只把 DXVK / VKD3D / FAudio / vcrun / DirectX
+    等 WinBridge 自己能定址的归档取到 `~/.local/share/winbridge/cache/<组件>/`，
+    已缓存的跳过、损坏的重新下载；winetricks 负责的（.NET、字体等）明确说明
+    「在安装时由 winetricks 下载」，绝不为了「下载」去跑安装
+  - 旧行为是把基础组件直接装进当时选中的容器，既要求先有容器（没有就弹
+    「请先在左侧选择一个容器」），又可能装进用户没打算用的那个
+  - 菜单改名为「文件 → 下载组件文件（不安装）」，进度条在状态栏、可取消，
+    结束后汇总「已缓存 N 项 / 哪些失败可重试」
+- **组件没装完不再每次启动都弹安装框**：启动检测把问过的那批组件记到
+  `bottle.json` 的 `declined_components`（回答「是」还是「否」都算），之后启动
+  保持安静；想再问用新增的「工具 → 检查缺失组件」
+
+### 测试
+
+- 新增 `tests/test_prefix32_prefetch.py`（24 例）：前缀 32 位状态判定、
+  重建 syswow64 的完整动作序列（含用 syswow64 的 cmd.exe 验证、wineboot 没重建
+  时改口建议新建容器、取消时不碰任何东西）、prefetch 只下载不装且不碰 Wine、
+  回答一次即静音、沙箱构建入口
+- 全量 14 个测试模块通过
+
+## [1.3.6] - 2026-12-05
+
+### 问题修复
+
+- **Debian/Ubuntu 只装了 `wine64` 时组件安装全部失败**：这类机器上 win64 容器能建、
+  64 位程序能跑，但任何 32 位负载都在 syswow64 里崩，日志只有一句
+  `wine: failed to load L"\\??\\C:\windows\syswow64\ntdll.dll" / error c0000135`，
+  看起来像 dotnet48 的包坏了。现在：
+  - `Wine.supports_32bit()` 按 Wine 自己的树判断（`lib/wine/i386-windows/ntdll.dll`
+    等）；**下载版 runner 只看自身树**，不会被系统的 wine32 误判为可用；结果不缓存，
+    装完 wine32 立刻生效
+  - 会真正执行 32 位安装程序的组件（.NET Framework、VC++、DirectX 等）在缺 32 位时
+    **直接 fail-fast**，返回写明 `wine32:i386` 修复步骤的提示，不再先下载再失败；
+    DXVK / VKD3D / FAudio 这类纯文件复制不受影响
+  - 任何输出里出现 `c0000135` / `syswow64 ntdll` 时，把原因与修复命令拼在原始日志
+    前面，其他失败保持原样
+- **组件页新增环境提示与「补齐 32 位支持」按钮**：系统 Wine 缺 32 位时一键执行
+  `dpkg --add-architecture i386 && apt-get update && apt-get install -y wine32:i386`
+  （pkexec 授权，进度条在后台线程跑，完成后自动复查提示）；下载版 runner 缺 32 位时
+  明确说明「装 wine32 救不了它，请换/更新自带 32 位的运行时」；非 Debian 系给
+  Fedora（`wine.i686`）/ Arch（`lib32-wine`）的包名
+- **新建容器对话框提前警告**：选中不带 32 位组件的 Wine 时，Wine 行直接追加说明，
+  切换架构或手填自定义路径都会刷新
+
+- **一键安装脚本自己检查并补齐 32 位 Wine**：`packaging/install.sh` 装完 winbridge
+  后会看 Wine 树里有没有 `i386-windows/ntdll.dll`、dpkg 是否启用了 i386 架构、
+  APT 源里有没有 wine32 候选版本，缺就依次执行 `dpkg --add-architecture i386` →
+  `apt-get update` → `apt-get install -y wine32:i386`（回退 `wine32`），装完再复查
+  一次；源里确实没有 wine32 时只警告并给出手动命令，不会盲目装包。新增
+  `--check-wine32`（只读检查，不要密码）、`--no-wine32`（跳过补齐）两个参数，
+  `--check` 也会顺带打印 32 位状态
+- **补齐就是直接装 wine32，不再预判「装不了」**：以前脚本先用 `apt-cache policy`
+  探候选版本，探不到就放弃并报「APT 源里没有 wine32 的候选版本」——可那次
+  `apt-get update` 本身是失败的，索引还没落地，探测结果并不代表 apt 的真实答案
+  （虚拟机上就是这么卡在「无法自动补齐」）。现在流程是：启用 i386 架构 →
+  刷新索引（失败也继续）→ **`apt-get install -y wine32:i386`，失败再试
+  `wine32`** → 复查 `i386-windows/ntdll.dll` 是否真的到位
+- **装不上才解释原因**：apt 的 `E:` 原文会被打印出来；随后扫描
+  `/etc/apt/sources.list{,.d}`，把写死 `[arch=amd64]` / `Architectures: amd64`
+  且不含 i386 的源按 `文件:行号` 列出来（这类源让 apt 根本不下载 32 位索引），
+  并给出 `sudo apt install -y wine32:i386` 与「改用自带 32 位的运行时」两条出路。
+  加 `--fix-arch-pins`（或 `WINBRIDGE_FIX_ARCH_PINS=1`）时会自动给这些源补上
+  i386（原文件备份 `*.bak`）、重新刷新并**再试一次安装**；不加参数时只报行号与
+  建议，不动用户的源
+- **修掉一个只读检查索要密码的问题**：`--check` 之外的只读模式此前会先走
+  `sudo -v`，`--check-wine32` 同样不该弹授权框，现在只读模式一律不用 sudo
+
+### 测试
+
+- 新增 `tests/test_wine32_support.py`（19 例）：32 位支持判定（含「不吃系统 wine32」
+  与「装完立刻生效」）、组件安装前置拦截与 DXVK 不被拦截、`c0000135` 日志翻译、
+  wine32 修复计划（系统 Wine / runner / 非 dpkg 三种）、新建容器对话框警告
+- 新增 `tests/test_install_wine32.py`（11 例）：把 install.sh 的 32 位小节单独 source
+  起来，用桩 `dpkg`/`dpkg-query`/`apt-cache`/`apt-get` 驱动，验证「已就绪不动系统」
+  「缺架构+缺包才 add-architecture」「i386 已启用则跳过」「源里没有候选版本时不装」
+  「没有系统 Wine 时不推 distro 的 wine32」「只读模式不调用 sudo」，
+  以及写死架构的源：探测不到候选版本时**仍然会真的去装一次**、失败后按
+  `文件:行号` 报出问题所在、默认不改用户的源、`--fix-arch-pins` 会补上 i386
+  并保留 `*.bak` 后重试到装成功、update 失败时打印 apt 的 `E:` 原文
+- 全量 13 个测试模块通过
+
 ## [1.3.5] - 2026-12-05
 
 ### 问题修复

@@ -479,6 +479,14 @@ class BottleDetailWidget(QWidget):
         section_title.setObjectName("sectionTitle")
         section_layout.addWidget(section_title)
 
+        # Shown only when this bottle's Wine cannot run 32-bit code: the
+        # failures look like broken components otherwise.
+        self.comp_env_hint = QLabel()
+        self.comp_env_hint.setObjectName("hint")
+        self.comp_env_hint.setWordWrap(True)
+        self.comp_env_hint.setVisible(False)
+        section_layout.addWidget(self.comp_env_hint)
+
         # Component table
         self.comp_table = QTableWidget()
         self.comp_table.setColumnCount(3)
@@ -519,6 +527,22 @@ class BottleDetailWidget(QWidget):
         self.btn_refresh_comp.setObjectName("btnDefault")
         self.btn_refresh_comp.clicked.connect(self.refresh_components)
         btn_layout.addWidget(self.btn_refresh_comp)
+
+        self.btn_fix_32bit = QPushButton("补齐 32 位支持")
+        self.btn_fix_32bit.setObjectName("btnDefault")
+        self.btn_fix_32bit.setToolTip(
+            "安装系统的 wine32:i386（需要管理员权限）")
+        self.btn_fix_32bit.setVisible(False)
+        self.btn_fix_32bit.clicked.connect(self.install_32bit_support)
+        btn_layout.addWidget(self.btn_fix_32bit)
+
+        self.btn_fix_prefix32 = QPushButton("修复 32 位半边")
+        self.btn_fix_prefix32.setObjectName("btnDefault")
+        self.btn_fix_prefix32.setToolTip(
+            "重建容器内残缺的 syswow64（会先结束容器会话）")
+        self.btn_fix_prefix32.setVisible(False)
+        self.btn_fix_prefix32.clicked.connect(self.repair_32bit_prefix)
+        btn_layout.addWidget(self.btn_fix_prefix32)
 
         btn_layout.addStretch()
         section_layout.addLayout(btn_layout)
@@ -2269,6 +2293,180 @@ class BottleDetailWidget(QWidget):
             colour = self.theme.get("success" if comp["name"] in installed else "text_muted")
             status_item.setForeground(QColor(colour))
             self.comp_table.setItem(row, 2, status_item)
+        self._update_32bit_hint()
+
+    def _32bit_plan(self) -> dict:
+        """wine32 remedy for this bottle's Wine ({} when none loaded)."""
+        if not self.current_bottle:
+            return {}
+        return WineRuntimeManager(self.config).wine32_install_plan(
+            self.current_bottle.wine_path)
+
+    def _update_32bit_hint(self):
+        """Say up front why 32-bit code cannot run in this bottle.
+
+        Two different holes look identical from the outside: the Wine itself
+        has no i386 half (fix: install wine32), or the prefix was created
+        before that half existed and its syswow64 is a stub (fix: rebuild the
+        prefix's 32-bit files).
+        """
+        hint = getattr(self, "comp_env_hint", None)
+        if hint is None:
+            return
+        bottle = self.current_bottle
+        state = bottle.wine.prefix_32bit_state(str(bottle.path)) if bottle else "missing"
+        plan = self._32bit_plan()
+
+        self.btn_fix_32bit.setVisible(False)
+        self.btn_fix_prefix32.setVisible(False)
+        if state == "no_wine32":
+            reason = plan.get("reason") or ""
+            hint.setText(
+                "这个 Wine 缺少 32 位（i386）支持：.NET Framework、VC++ 等 "
+                "32 位安装程序都会以 error c0000135 失败。"
+                + ("点「补齐 32 位支持」安装 wine32:i386 后即可正常安装组件。"
+                   if plan.get("available") else "\n" + reason))
+            hint.setVisible(True)
+            self.btn_fix_32bit.setVisible(bool(plan.get("available")))
+            return
+        if state == "broken_prefix":
+            hint.setText(
+                "这个容器是在 Wine 还没有 32 位组件时建的：里面的 syswow64 只有"
+                "几个文件，32 位程序与 .NET / VC++ 安装都会以 error c0000135 失败。"
+                "点「修复 32 位半边」会结束容器会话并重建这批系统文件"
+                "（约 1~2 分钟，不影响已装的程序）。")
+            hint.setVisible(True)
+            self.btn_fix_prefix32.setVisible(True)
+            return
+        hint.setVisible(False)
+
+    def repair_32bit_prefix(self):
+        """Rebuild the prefix's half-built syswow64, off the GUI thread."""
+        bottle = self.current_bottle
+        if bottle is None:
+            return
+        reply = QMessageBox.question(
+            self, "修复 32 位半边",
+            f"这会结束容器「{bottle.name}」的 Wine 会话，删除并重建\n"
+            "C:\\windows\\syswow64（当前只有残缺的 32 位系统文件），\n"
+            "然后重新生成并验证 32 位程序能否启动，约 1~2 分钟。\n\n"
+            "已安装的程序与组件记录不受影响。确定执行吗？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if reply != QMessageBox.Yes:
+            return
+
+        bottle_path = str(bottle.path)
+        wine = bottle.wine
+
+        class Prefix32Thread(QThread):
+            status = pyqtSignal(str)
+            progress = pyqtSignal(int, int)
+            finished_sig = pyqtSignal(bool, str)
+
+            def __init__(self, cancel_event):
+                super().__init__()
+                self._cancel_event = cancel_event
+
+            def run(self):
+                def on_progress(value, _total, message=None):
+                    self.progress.emit(value, 100)
+                    if message:
+                        self.status.emit(message)
+
+                ok, message = wine.repair_32bit_prefix(
+                    bottle_path, on_progress, self._cancel_event)
+                self.finished_sig.emit(ok, message)
+
+        self._fix32_cancel = threading.Event()
+        self._fix32_thread = Prefix32Thread(self._fix32_cancel)
+        self._fix32_thread.status.connect(self.comp_status.setText)
+        self._fix32_thread.progress.connect(self.comp_progress.setValue)
+        self._fix32_thread.finished_sig.connect(self._on_prefix32_done)
+        self.comp_progress.setVisible(True)
+        self.comp_progress.setRange(0, 100)
+        self.comp_progress.setValue(0)
+        self.btn_install.setEnabled(False)
+        self.btn_fix_prefix32.setEnabled(False)
+        self._fix32_thread.start()
+
+    def _on_prefix32_done(self, ok: bool, detail: str):
+        """Report the syswow64 rebuild and refresh the hint."""
+        self.comp_progress.setVisible(False)
+        self.btn_install.setEnabled(True)
+        self.btn_fix_prefix32.setEnabled(True)
+        if ok:
+            QMessageBox.information(self, "修复完成", detail or "32 位半边已重建。")
+        else:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("修复失败")
+            box.setText(detail or "重建容器内 32 位系统文件失败。")
+            box.setInformativeText(
+                "仍然失败时，最可靠的做法是新建一个容器"
+                "（现在 Wine 已带 32 位组件，新前缀会一次建全）。")
+            box.exec_()
+        self._update_32bit_hint()
+
+    def install_32bit_support(self):
+        """Install wine32:i386 through pkexec, off the GUI thread."""
+        plan = self._32bit_plan()
+        if not plan.get("available"):
+            QMessageBox.information(self, "需要手动安装",
+                                    plan.get("reason") or "无法自动安装")
+            return
+        reply = QMessageBox.question(
+            self, "补齐 32 位 Wine 支持",
+            "将执行：\n  dpkg --add-architecture i386（如未启用）\n"
+            "  apt-get update\n  apt-get install -y wine32:i386\n\n"
+            "需要管理员权限，过程中会弹出系统授权框，请在框里输入密码。\n"
+            "确定继续吗？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if reply != QMessageBox.Yes:
+            return
+
+        command = plan["command"]
+        self.comp_progress.setVisible(True)
+        self.comp_progress.setRange(0, 0)
+        self.comp_progress.setFormat("正在安装 32 位 Wine 支持…")
+        self.btn_install.setEnabled(False)
+        self.btn_fix_32bit.setEnabled(False)
+
+        class Wine32Thread(QThread):
+            finished_sig = pyqtSignal(bool, str)
+
+            def run(self):
+                try:
+                    result = subprocess.run(
+                        command, capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", timeout=1800)
+                except Exception as error:  # noqa: BLE001
+                    self.finished_sig.emit(False, str(error))
+                    return
+                detail = (result.stderr or result.stdout or "").strip()
+                self.finished_sig.emit(result.returncode == 0, detail[-800:])
+
+        self._wine32_thread = Wine32Thread()
+        self._wine32_thread.finished_sig.connect(self._on_wine32_done)
+        self._wine32_thread.start()
+
+    def _on_wine32_done(self, ok: bool, detail: str):
+        """Finish the wine32 install: report, then re-check the hint."""
+        self.comp_progress.setRange(0, 100)
+        self.comp_progress.setVisible(False)
+        self.btn_install.setEnabled(True)
+        self.btn_fix_32bit.setEnabled(True)
+        if ok:
+            QMessageBox.information(
+                self, "已补齐 32 位支持",
+                "wine32 已安装，可以重新安装刚才失败的组件了。")
+        else:
+            msg_box = QMessageBox(self)
+            msg_box.setIcon(QMessageBox.Warning)
+            msg_box.setWindowTitle("安装失败")
+            msg_box.setText("32 位 Wine 支持安装失败。")
+            msg_box.setDetailedText(detail or "（无输出）")
+            msg_box.exec_()
+        self._update_32bit_hint()
 
     def install_component(self):
         """Install the selected component in a background thread.

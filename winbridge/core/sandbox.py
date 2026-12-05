@@ -98,6 +98,70 @@ def instance_pids_for_prefix(prefix: str,
 _APPS_CACHE: Dict[str, Optional[bool]] = {}
 
 
+def flatpak_installed() -> bool:
+    """Is flatpak itself available? (The runtime being built is separate.)"""
+    return _flatpak() is not None
+
+
+def build_script_path() -> Optional[Path]:
+    """The script that builds the sandbox runtime, shipped with WinBridge.
+
+    Source trees keep it in ``packaging/``; the .deb installs the same file
+    under ``/usr/lib/winbridge/packaging/``.
+    """
+    project_root = Path(__file__).resolve().parent.parent.parent
+    candidate = project_root / "packaging" / "build-sandbox-runtime.sh"
+    return candidate if candidate.is_file() else None
+
+
+def build_runtime(progress_callback=None, cancel_event=None) -> tuple:
+    """Build and install the sandbox runtime, reporting its output.
+
+    Takes a minute or two (flatpak build-export plus extension installs), so
+    callers must run it off the GUI thread. Returns ``(ok, message)``.
+    """
+    script = build_script_path()
+    if script is None:
+        return False, ("未找到 packaging/build-sandbox-runtime.sh"
+                       "（源码目录下为 packaging/build-sandbox-runtime.sh）")
+    if not flatpak_installed():
+        return False, "未安装 flatpak，无法构建沙箱运行时"
+
+    def report(message: str):
+        if progress_callback:
+            progress_callback(message)
+
+    report("正在构建 flatpak 沙箱运行时…")
+    process = None
+    lines: List[str] = []
+    try:
+        process = subprocess.Popen(
+            ["bash", str(script)], stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True,
+            encoding="utf-8", errors="replace",
+            stdin=subprocess.DEVNULL, bufsize=1)
+        assert process.stdout is not None
+        for line in process.stdout:
+            line = line.strip()
+            if line:
+                lines.append(line)
+                report(line[:120])
+            if cancel_event is not None and cancel_event.is_set():
+                process.terminate()
+                return False, "已取消"
+        returncode = process.wait(timeout=60)
+    except Exception as error:  # noqa: BLE001 - surfaced to the dialog
+        return False, str(error)
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+
+    tail = "\n".join(lines[-6:])
+    if returncode != 0:
+        return False, (tail or "构建脚本执行失败")[:600]
+    return True, tail or "沙箱运行时已安装"
+
+
 def app_installed(app_id: str = APP_ID) -> bool:
     """Is the sandbox runtime app installed (user or system)?"""
     if app_id in _APPS_CACHE:

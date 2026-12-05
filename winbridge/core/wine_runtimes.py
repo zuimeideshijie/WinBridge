@@ -92,7 +92,7 @@ def _fetch_releases(repo: str, timeout: int = 8,
     for url in _api_urls(repo, per_page):
         try:
             request = urllib.request.Request(
-                url, headers={"User-Agent": "WinBridge/1.3.5"})
+                url, headers={"User-Agent": "WinBridge/1.3.7"})
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 data = json.loads(response.read().decode("utf-8", "replace"))
             if isinstance(data, list):
@@ -346,6 +346,80 @@ class WineRuntimeManager:
             "version": self.probe_version(str(path)) if exists else "",
             "target": os.path.realpath(path) if exists else str(path),
         }
+
+    @staticmethod
+    def _wine_root(wine_path: str) -> Path:
+        """The tree a Wine binary belongs to (``bin/wine`` -> its parent)."""
+        try:
+            return Path(wine_path).resolve().parent.parent
+        except (OSError, RuntimeError):
+            return Path("")
+
+    @staticmethod
+    def _has_i386_arch() -> bool:
+        """Is the i386 dpkg architecture enabled?"""
+        try:
+            result = subprocess.run(["dpkg", "--print-foreign-architectures"],
+                                    capture_output=True, text=True,
+                                    encoding="utf-8", errors="replace",
+                                    timeout=10)
+        except Exception:
+            return False
+        return "i386" in result.stdout.split()
+
+    def wine32_install_plan(self, wine_path: str = "") -> dict:
+        """How to add 32-bit (i386) support to a Wine, without running it.
+
+        Debian and Ubuntu split Wine into `wine64` and `wine32:i386`; with
+        only the first half every 32-bit installer inside a bottle aborts
+        with `error c0000135`, which users otherwise read as "WinBridge
+        装组件失败".
+        """
+        from .wine import Wine
+
+        path = wine_path or self.config.wine_path
+        wine = Wine(path)
+        plan = {
+            "wine_path": path,
+            "needed": not wine.supports_32bit(),
+            "available": False,
+            "command": [],
+            "reason": "",
+        }
+        if not plan["needed"]:
+            return plan
+        if not Path(path).exists():
+            plan["reason"] = ("该 Wine 可执行文件不存在，请先在「工具 → Wine 版本管理」"
+                              "下载运行时或安装系统 Wine")
+            return plan
+        # apt's wine32 only helps the distro Wine. A downloaded runner keeps
+        # its own lib/wine tree, so a 64-bit-only build has to be replaced,
+        # not supplemented.
+        if not str(self._wine_root(path)).startswith("/usr"):
+            plan["reason"] = (
+                "这个 Wine 运行时自身不带 32 位（i386）组件，装系统的 "
+                "wine32 也救不了它。请在容器「配置 → Wine 版本」改用自带 "
+                "32 位的版本（Wine 11 / Soda / Proton 11），"
+                "或在「Wine 版本管理」里更新到新版本。")
+            return plan
+        if not shutil.which("dpkg") or not shutil.which("apt-get"):
+            plan["reason"] = (
+                "非 Debian/Ubuntu 系统，请用系统包管理器补上 32 位 Wine："
+                "Fedora 装 wine.i686，Arch 启用 multilib 后装 lib32-wine")
+            return plan
+        if not shutil.which("pkexec"):
+            plan["reason"] = "未找到 pkexec（polkit），无法请求管理员权限"
+            return plan
+
+        steps = []
+        if not self._has_i386_arch():
+            steps.append("dpkg --add-architecture i386")
+        steps.append("apt-get update")
+        steps.append("(apt-get install -y wine32:i386"
+                     " || apt-get install -y wine32)")
+        plan["command"] = ["pkexec", "sh", "-c", " && ".join(steps)]
+        plan["available"] = True
+        return plan
 
     def delete_runner(self, runner: dict) -> tuple:
         """Delete one WinBridge-managed runner directory.

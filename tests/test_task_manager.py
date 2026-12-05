@@ -186,6 +186,7 @@ class ZombieAncestryTests(unittest.TestCase):
     """Real /proc check: an unreaped process belongs to its session's bottle."""
 
     def test_a_zombie_under_the_session_is_attributed(self):
+        import shutil
         import subprocess
         import time
         from unittest import mock
@@ -193,8 +194,10 @@ class ZombieAncestryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             prefix = Path(tmp) / "bottles" / "game"
             prefix.mkdir(parents=True)
+            # A real ELF, not a shell script: a script's zombie is reported
+            # as "[sh] <defunct>", which this test is not about.
             exe = Path(tmp) / "Player.exe"
-            exe.write_text("#!/bin/sh\nexit 0\n")
+            shutil.copy("/bin/true", exe)
             exe.chmod(0o755)
 
             # A holder that starts the game and never waits for it, so the
@@ -204,7 +207,17 @@ class ZombieAncestryTests(unittest.TestCase):
                  f"import subprocess, time; "
                  f"subprocess.Popen(['{exe}']); time.sleep(30)"])
             self.addCleanup(holder.kill)
-            time.sleep(1.5)
+            # Wait for the child to actually become a zombie; a fixed sleep is
+            # flaky on a loaded machine.
+            for _ in range(50):
+                listing = subprocess.run(
+                    ["ps", "-o", "stat=", "-p", str(holder.pid)],
+                    capture_output=True, text=True).stdout
+                if "[Player.exe]" in subprocess.run(
+                        ["ps", "-eo", "args"], capture_output=True,
+                        text=True).stdout:
+                    break
+                time.sleep(0.2)
 
             wine = Wine("/usr/bin/wine")
             with mock.patch.object(Wine, "_session_pids",
@@ -214,9 +227,12 @@ class ZombieAncestryTests(unittest.TestCase):
                 processes = wine.list_processes(str(prefix))
 
             zombies = [item for item in processes if item.get("zombie")]
-            self.assertEqual([item["name"] for item in zombies],
-                             ["Player.exe"])
-            self.assertEqual(zombies[0]["status"], "已退出（未回收）")
+            # Other tests in this module leave zombies of their own, so look
+            # for ours rather than demanding it be the only one.
+            self.assertIn("Player.exe", [item["name"] for item in zombies])
+            ours = next(item for item in zombies
+                        if item["name"] == "Player.exe")
+            self.assertEqual(ours["status"], "已退出（未回收）")
 
 
 class SessionKillTests(unittest.TestCase):

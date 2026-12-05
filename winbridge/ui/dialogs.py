@@ -24,6 +24,7 @@ from ..core.download import ComponentManager
 from ..core import registry
 from ..core.wine_runtimes import WineRuntimeManager, available_builds
 from ..core.sandbox import app_installed as sandbox_available
+from ..core.sandbox import flatpak_installed as flatpak_present
 
 
 def same_wine(path_a: str, path_b: str) -> bool:
@@ -120,6 +121,9 @@ class CreateBottleDialog(QDialog):
         self.arch_group = QButtonGroup(self)
         self.arch_group.addButton(self.arch_64)
         self.arch_group.addButton(self.arch_32)
+        self.arch_group.buttonToggled.connect(
+            lambda *_a: self._set_wine_hint(getattr(
+                self, "_wine_hint_base", "")))
         field("架构", radio_row(self.arch_64, self.arch_32))
 
         self.environment_combo = QComboBox()
@@ -151,6 +155,9 @@ class CreateBottleDialog(QDialog):
         self.wine_path_input = QLineEdit()
         self.wine_path_input.setPlaceholderText("选择 Wine 二进制文件...")
         self.wine_path_input.setVisible(False)
+        self.wine_path_input.textChanged.connect(
+            lambda _text: self._set_wine_hint(getattr(
+                self, "_wine_hint_base", self.wine_ver_hint.text())))
         wine_ver_layout.addWidget(self.wine_path_input, 3)
 
         self.btn_browse_wine = QPushButton("浏览...")
@@ -310,19 +317,39 @@ class CreateBottleDialog(QDialog):
                     f"已选择: {default['label']} {default.get('version') or ''}"
                     .strip())
 
+    def _set_wine_hint(self, text: str):
+        """Wine line plus the 32-bit warning, kept in one place."""
+        self._wine_hint_base = text
+        self.wine_ver_hint.setText(text + self._32bit_warning())
+
+    def _32bit_warning(self) -> str:
+        """Warn when the chosen Wine cannot run 32-bit code at all.
+
+        Debian/Ubuntu ship Wine as two packages; a machine with only `wine64`
+        creates a win64 prefix that seems fine and then fails on every 32-bit
+        program and installer (error c0000135). Saying it here beats finding
+        out when .NET refuses to install.
+        """
+        path = self.get_wine_path()
+        if not path or Wine(path).supports_32bit():
+            return ""
+        return ("\n该 Wine 不带 32 位（i386）组件：容器里的 32 位程序和 "
+                ".NET / VC++ 等安装程序都会失败。Debian/Ubuntu 请安装 "
+                "wine32:i386，或改用自带 32 位的运行时（Wine 11 / Soda）。")
+
     def on_wine_source_changed(self, index: int):
         """Handle Wine source selection change."""
         is_custom = self.wine_source_combo.currentData() is None
         self.wine_path_input.setVisible(is_custom)
         self.btn_browse_wine.setVisible(is_custom)
         if is_custom:
-            self.wine_ver_hint.setText("选择 Wine 二进制文件")
+            self._set_wine_hint("选择 Wine 二进制文件")
         else:
             data = self.wine_source_combo.currentData()
             if data == self.config.wine_path:
-                self.wine_ver_hint.setText(f"当前: {self.wine.version}")
+                self._set_wine_hint(f"当前: {self.wine.version}")
             else:
-                self.wine_ver_hint.setText(
+                self._set_wine_hint(
                     f"选择: {self.wine_source_combo.currentText()}")
 
     def browse_wine_path(self):
@@ -337,9 +364,9 @@ class CreateBottleDialog(QDialog):
                     [path, "--version"], capture_output=True, text=True, timeout=5
                 )
                 ver = result.stdout.strip() or "unknown"
-                self.wine_ver_hint.setText(f"选择: {ver}")
+                self._set_wine_hint(f"选择: {ver}")
             except Exception:
-                self.wine_ver_hint.setText("无法获取版本信息")
+                self._set_wine_hint("无法获取版本信息")
 
     def get_wine_path(self) -> str:
         """Get the selected Wine path ("" when nothing usable is selected).
@@ -457,15 +484,28 @@ class FirstRunDialog(QDialog):
         options_title.setObjectName("sectionTitle")
         options_layout.addWidget(options_title)
 
-        self.download_base = QCheckBox("下载基础组件 (Wine-GE, DXVK, vcrun 等)")
+        self.download_base = QCheckBox("下载组件文件（DXVK、VKD3D、vcrun、DirectX 等）")
         self.download_base.setChecked(True)
+        self.download_base.setToolTip(
+            "只把文件取回本机缓存，不安装到任何容器；"
+            "以后在容器「组件」页安装时可直接用缓存，不再重复下载")
         options_layout.addWidget(self.download_base)
 
+        # Worth offering only where flatpak exists and the runtime is missing.
+        self.build_sandbox = QCheckBox("编译沙箱运行时（flatpak，宿主显卡跑不动的老游戏用）")
+        can_build = flatpak_present()
+        self.build_sandbox.setChecked(can_build and not sandbox_available())
+        self.build_sandbox.setEnabled(can_build)
+        self.build_sandbox.setToolTip(
+            "构建并安装一个很小的 flatpak 应用作为沙箱运行时，约 1~3 分钟")
+        options_layout.addWidget(self.build_sandbox)
+
         hint = QLabel(
-            "基础文件将从 GitCode 下载。\n"
-            "如果网络不佳，可跳过此步骤稍后手动下载。"
+            "组件文件只下载、不安装，也不需要先有容器。\n"
+            "如果网络不佳，可跳过此步骤稍后在「文件 → 下载组件文件」重试。"
         )
         hint.setObjectName("hint")
+        hint.setWordWrap(True)
         options_layout.addWidget(hint)
 
         layout.addWidget(options_frame)

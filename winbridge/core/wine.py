@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 from .sandbox import SandboxRuntime, sandbox_for_prefix
 
@@ -43,6 +43,29 @@ _HOST_CORE_FONTS = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuMono.ttf",
 ]
+
+
+# Where a Wine tree keeps the 32-bit (i386) Windows binaries. A Wine that was
+# built — or packaged, as Debian's wine64 without wine32:i386 — without them
+# cannot load `C:\\windows\\syswow64\\*` at all, and every 32-bit installer
+# then dies with
+#   wine: failed to load L"\\??\\C:\\windows\\syswow64\\ntdll.dll"
+#   error c0000135
+_I386_PE_DIRS = (
+    "lib/wine/i386-windows",
+    "lib64/wine/i386-windows",
+    "lib/x86_64-linux-gnu/wine/i386-windows",
+    "lib/i386-linux-gnu/wine/i386-windows",
+)
+_SYSTEM_I386_PE_DIRS = (
+    "/usr/lib/i386-linux-gnu/wine/i386-windows",
+    "/usr/lib32/wine/i386-windows",
+    "/usr/lib/wine/i386-windows",
+)
+# A win64 prefix normally has more than a thousand files in syswow64. A prefix
+# created while Wine had no i386 half at all gets a handful of them and then
+# fails every 32-bit program with `c0000135` even after wine32 is installed.
+SYSWOW64_MIN_FILES = 200
 
 
 def _sandbox_env(environment: Dict[str, str]) -> Dict[str, str]:
@@ -311,6 +334,137 @@ class Wine:
         except OSError:
             pass
         return ""
+
+    def i386_payload_dir(self) -> Optional[Path]:
+        """Directory holding this Wine's i386 Windows binaries, or None."""
+        if not Path(self.wine_path).exists():
+            # A path that is not a Wine at all must not inherit the system's
+            # answer — callers use None to mean "this one cannot run 32-bit".
+            return None
+        try:
+            root = Path(self.wine_path).resolve().parent.parent
+        except (OSError, RuntimeError):
+            return None
+        candidates = [root / relative for relative in _I386_PE_DIRS]
+        # Debian/Ubuntu install the binary into /usr/bin and the payloads into
+        # /usr/lib/<triplet>/wine, so the multiarch dirs only belong to the
+        # search for the distro package. A downloaded runner is judged by its
+        # own tree — otherwise a 64-bit-only build would look like it can run
+        # 32-bit code just because the system happens to ship wine32.
+        if str(root) == "/usr" or str(root).startswith("/usr/"):
+            candidates += [Path(absolute)
+                           for absolute in _SYSTEM_I386_PE_DIRS]
+        for directory in candidates:
+            if (directory / "ntdll.dll").is_file():
+                return directory
+        return None
+
+    def supports_32bit(self) -> bool:
+        """Can this Wine run 32-bit (i386) Windows programs?
+
+        Debian and Ubuntu ship the 64-bit half as `wine64` and the 32-bit half
+        as `wine32:i386`; a machine with only the former still creates win64
+        prefixes that look fine and then fail on every 32-bit payload with
+        `error c0000135`. Probing the tree is enough — Wine has no i386
+        fallback when those files are absent.
+
+        Not cached: installing wine32 has to take effect without a restart.
+        """
+        return self.i386_payload_dir() is not None
+
+    def syswow64_dir(self, bottle_path: str) -> Path:
+        return Path(bottle_path) / "drive_c" / "windows" / "syswow64"
+
+    def prefix_32bit_state(self, bottle_path: str) -> str:
+        """How well this prefix can run 32-bit code.
+
+        ``"ok"`` the 32-bit half is there, ``"broken_prefix"`` the Wine itself
+        can do 32-bit but this prefix was built without it, ``"no_wine32"`` the
+        Wine has no i386 payload at all, ``"win32"`` a pure 32-bit prefix
+        (nothing to check), ``"missing"`` no prefix yet.
+        """
+        prefix = Path(bottle_path)
+        if not (prefix / "drive_c" / "windows" / "system32").is_dir():
+            return "missing"
+        arch = self.get_prefix_arch(bottle_path)
+        if arch == "win32":
+            return "win32"
+        if not self.supports_32bit():
+            return "no_wine32"
+        syswow64 = self.syswow64_dir(bottle_path)
+        try:
+            files = [entry for entry in syswow64.iterdir()]
+        except OSError:
+            files = []
+        if not (syswow64 / "ntdll.dll").is_file():
+            return "broken_prefix"
+        if len(files) < SYSWOW64_MIN_FILES:
+            return "broken_prefix"
+        return "ok"
+
+    def repair_32bit_prefix(self, bottle_path: str,
+                            progress_callback: Callable = None,
+                            cancel_event=None) -> tuple:
+        """Rebuild the prefix's 32-bit half in place.
+
+        Wine fills ``syswow64`` while creating a prefix; a prefix made before
+        wine32 was installed keeps a stub of it, and ``wineboot -u`` alone does
+        not re-populate an existing directory. So the repair drops the
+        half-built directory and lets wineboot lay it down again, then asks a
+        real 32-bit program whether it works — the only check that counts.
+
+        Returns ``(ok, message)``.
+        """
+        prefix = Path(bottle_path)
+        windows = prefix / "drive_c" / "windows"
+        syswow64 = self.syswow64_dir(bottle_path)
+        if not (windows / "system32").is_dir():
+            return False, "这个容器还没有可用的前缀"
+
+        def report(value: int, message: str):
+            if progress_callback:
+                progress_callback(value, 100, message)
+
+        if cancel_event is not None and cancel_event.is_set():
+            return False, "已取消"
+        report(5, "正在结束容器的 Wine 会话...")
+        self.kill(bottle_path)
+
+        # Only ever drop a directory that really is a prefix's syswow64.
+        if syswow64.exists():
+            report(20, "正在移除残缺的 syswow64...")
+            shutil.rmtree(syswow64, ignore_errors=True)
+            if syswow64.exists() and any(syswow64.iterdir()):
+                return False, f"无法删除 {syswow64}，请先关闭容器里正在运行的程序"
+
+        report(45, "正在重建 32 位系统文件（wineboot -u）...")
+        try:
+            self.run_cmd(bottle_path, ["wineboot", "-u"], timeout=300)
+        except Exception as error:  # noqa: BLE001 - surfaced to the dialog
+            return False, f"wineboot 执行失败：{error}"
+
+        if not syswow64.is_dir():
+            return False, ("wineboot 没有重新生成 syswow64，"
+                           "这个前缀救不回来，建议新建一个容器")
+
+        report(75, "正在验证 32 位程序能否启动...")
+        # `wine cmd` would run the 64-bit cmd.exe; the syswow64 one is the
+        # only proof that 32-bit code loads.
+        result = self.run_cmd(
+            bottle_path,
+            ["C:\\windows\\syswow64\\cmd.exe", "/c", "echo", "ok32"],
+            timeout=120)
+        output = (result.stdout or "") + (result.stderr or "")
+        if result.returncode != 0 or "ok32" not in output:
+            detail = "\n".join(
+                line for line in output.splitlines()
+                if line.startswith(("wine:", "err:")))[:400]
+            return False, ("重建之后 32 位程序仍然起不来。"
+                           + (f"\n{detail}" if detail else ""))
+
+        files = len(list(syswow64.iterdir())) if syswow64.exists() else 0
+        report(100, "32 位半边已重建")
+        return True, f"syswow64 已重新生成（{files} 个文件），32 位程序可以启动了"
 
     def get_prefix_arch(self, bottle_path: str) -> str:
         """Detect bottle architecture."""

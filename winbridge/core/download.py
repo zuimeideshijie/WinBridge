@@ -78,7 +78,7 @@ _SEGMENT_MIN_PIECE = 1 * 1024 * 1024
 def _open_url(url: str, timeout: int, method: str = None,
               headers: dict = None):
     """urlopen wrapper: MS hosts skip cert verification, others don't."""
-    request_headers = {"User-Agent": "WinBridge/1.3.5"}
+    request_headers = {"User-Agent": "WinBridge/1.3.7"}
     request_headers.update(headers or {})
     request = urllib.request.Request(url, headers=request_headers, method=method)
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
@@ -505,6 +505,126 @@ class ComponentManager:
         except Exception:
             return False
 
+    # Wine aborts a 32-bit process it cannot load with this pair of lines;
+    # on its own it looks like a broken component, not like a missing
+    # half of the Wine installation.
+    _32BIT_ERROR = re.compile(r"c0000135|syswow64.{0,4}ntdll", re.I)
+
+    def _32bit_blocker(self, bottle_path: str) -> str:
+        """Why 32-bit installers cannot run in this bottle ("" when fine).
+
+        Debian and Ubuntu split Wine into `wine64` and `wine32:i386`. A
+        machine that only has the first half still creates win64 prefixes
+        that work for 64-bit programs, but every 32-bit payload — .NET 4.8,
+        the VC++ installers, most DirectX files — aborts inside syswow64.
+        """
+        wine = self._wine_for_bottle(bottle_path)
+        if wine.supports_32bit():
+            return ""
+        if self._bottle_arch(bottle_path) == "win32":
+            return ""
+        return (
+            "该 Wine 缺少 32 位（i386）支持：容器里的 syswow64 加载不了，"
+            "所有 32 位安装程序都会以 error c0000135 失败。\n\n"
+            "Debian/Ubuntu 补齐即可：\n"
+            "    sudo dpkg --add-architecture i386\n"
+            "    sudo apt update\n"
+            "    sudo apt install -y wine32:i386\n"
+            "或在「工具 → Wine 版本管理」下载自带 32 位的运行时"
+            "（Wine 11 / Soda / Proton 11）。")
+
+    def _explain_32bit(self, bottle_path: str, log: str) -> str:
+        """Put the actionable reason in front of a raw c0000135 log."""
+        if not log or not self._32BIT_ERROR.search(log):
+            return log
+        blocker = self._32bit_blocker(bottle_path)
+        if not blocker:
+            return log
+        return f"{blocker}\n\n原始输出：\n{log}"
+
+    @staticmethod
+    def base_components() -> List[str]:
+        """Components worth fetching on first run (unavailable ones excluded)."""
+        return [name for name, info in COMPONENT_MAP.items()
+                if not info.get("skip_in_base")]
+
+    def _prefetch_targets(self, component_name: str,
+                          info: dict) -> List[tuple]:
+        """(url, local path) pairs; empty when winetricks owns the URLs."""
+        cache_dir = self.config.cache_dir / component_name
+        targets: List[tuple] = []
+        if info.get("redist"):
+            for url in info["redist"].get("urls", {}).values():
+                if url:
+                    targets.append((url, str(cache_dir / Path(url).name)))
+            return targets
+        gc = info.get("gitcode") or {}
+        if gc.get("type") == "precompiled_tarball":
+            url = gc.get("tarball_url", "")
+            name = gc.get("tarball_file") or (Path(url).name if url else "")
+            if url and name:
+                targets.append((url, str(cache_dir / name)))
+        elif gc.get("type") == "directx_redist":
+            url = gc.get("redist_url", "")
+            name = gc.get("redist_file") or (Path(url).name if url else "")
+            if url and name:
+                targets.append((url, str(cache_dir / name)))
+        return targets
+
+    def prefetch(self, component_name: str,
+                 progress_callback: Callable = None,
+                 cancel_event=None) -> tuple:
+        """Download a component's files into the cache, touching no prefix.
+
+        Ticking "下载基础组件" on first run used to install everything into
+        whichever bottle happened to be selected — which required a bottle to
+        exist at all, and silently picked the wrong one otherwise. Fetching the
+        archives is what first run can actually do on its own; installing stays
+        a per-bottle decision made on the components page.
+
+        Returns ``(ok, message)``.
+        """
+        info = COMPONENT_MAP.get(component_name)
+        if not info:
+            return False, f"未知组件 {component_name}"
+        label = info.get("label", component_name)
+
+        if info.get("direct"):
+            return True, f"{label} 用本地预置字体，无需下载"
+
+        targets = self._prefetch_targets(component_name, info)
+        if not targets:
+            # winetricks keeps its own URL list; running it would install,
+            # so there is nothing to do here beyond saying so.
+            return True, f"{label} 的文件由 winetricks 在安装时下载"
+
+        cached = 0
+        for index, (url, local_path) in enumerate(targets):
+            if cancel_event is not None and cancel_event.is_set():
+                return False, "已取消"
+            if Path(local_path).exists():
+                valid, _message = self._verify_file(local_path)
+                if valid:
+                    cached += 1
+                    continue
+                try:
+                    os.remove(local_path)
+                except OSError:
+                    pass
+            if progress_callback:
+                progress_callback(int(index * 100 / len(targets)), 100,
+                                  f"正在下载 {label}...")
+            ok, error = self._download_and_verify(
+                url, local_path, progress_callback, label,
+                cancel_event=cancel_event)
+            if not ok:
+                return False, f"{label}: {error}"
+
+        total = len(targets)
+        if cached == total:
+            return True, f"{label} 已在缓存（{total} 个文件）"
+        return True, f"{label} 下载完成（{total - cached}/{total} 个新文件）"
+
     def install(self, component_name: str, bottle_path: str,
                 progress_callback: Callable = None,
                 cancel_event=None) -> tuple:
@@ -550,24 +670,42 @@ class ComponentManager:
         except Exception:
             pass
 
+        # Only the paths that *run* a Windows installer need 32-bit Wine;
+        # DXVK/VKD3D/FAudio just copy files, so they are not blocked here.
+        precompiled = (info.get("gitcode") or {}).get("type")
+        runs_installer = not (info.get("direct")
+                              or precompiled == "precompiled_tarball")
+        if runs_installer:
+            blocker = self._32bit_blocker(bottle_path)
+            if blocker:
+                if progress_callback:
+                    progress_callback(0, 100, "该 Wine 缺少 32 位支持")
+                return False, blocker, {}, []
+
         try:
             # Custom direct install (bypasses winetricks entirely)
             if info.get("direct"):
-                return self._install_direct(component_name, info, bottle_path,
-                                            progress_callback, cancel_event)
+                return self._explain_result(
+                    bottle_path,
+                    self._install_direct(component_name, info, bottle_path,
+                                         progress_callback, cancel_event))
 
             # Microsoft packages (VC++ redistributables, MSXML security updates)
             if "redist" in info:
-                return self._install_redist_exe(component_name, info, bottle_path,
-                                                progress_callback, cancel_event)
+                return self._explain_result(
+                    bottle_path,
+                    self._install_redist_exe(component_name, info, bottle_path,
+                                             progress_callback, cancel_event))
 
             # Release assets downloaded through GITHUB_MIRRORS
             if "gitcode" in info:
                 install_type = info["gitcode"].get("type", "")
                 if install_type == "directx_redist":
-                    return self._install_directx_redist(
-                        component_name, info, bottle_path, progress_callback,
-                        cancel_event)
+                    return self._explain_result(
+                        bottle_path,
+                        self._install_directx_redist(
+                            component_name, info, bottle_path, progress_callback,
+                            cancel_event))
                 if install_type == "precompiled_tarball":
                     return self._install_precompiled_tarball(
                         component_name, info, bottle_path, progress_callback,
@@ -575,12 +713,21 @@ class ComponentManager:
                 return False, f"不支持的组件安装类型 '{install_type}'", {}, []
 
             # Fallback to winetricks for other components
-            return self._install_via_winetricks(component_name, info, bottle_path,
-                                                progress_callback, cancel_event)
+            return self._explain_result(
+                bottle_path,
+                self._install_via_winetricks(component_name, info, bottle_path,
+                                             progress_callback, cancel_event))
         except InstallCancelled:
             if progress_callback:
                 progress_callback(0, 100, f"{info['label']} 已取消")
             return False, "已取消", {}, []
+
+    def _explain_result(self, bottle_path: str, result: tuple) -> tuple:
+        """Same (ok, log, overrides, files), with c0000135 explained."""
+        ok, log, overrides, files = result
+        if ok:
+            return result
+        return False, self._explain_32bit(bottle_path, log), overrides, files
 
     def uninstall(self, component_name: str, bottle_path: str,
                   files: List[str] = None, overrides: dict = None,

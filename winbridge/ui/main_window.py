@@ -28,6 +28,19 @@ from .dialogs import (CreateBottleDialog, FirstRunDialog, TaskManagerDialog,
 # that make a fresh bottle look broken, so they are checked on startup.
 REQUIRED_COMPONENTS = ("corefonts", "cjkfonts", "allfonts", "dotnet48")
 
+
+def components_to_ask(bottle, force: bool = False) -> list:
+    """Missing required components worth asking about right now.
+
+    Answering the startup prompt records those components on the bottle, so a
+    half-finished install no longer drags the dialog back on every start.
+    `force` — 「工具 → 检查缺失组件」 — ignores that record.
+    """
+    declined = set() if force else set(bottle.declined_components)
+    return [name for name in REQUIRED_COMPONENTS
+            if name not in bottle.installed_components
+            and name not in declined]
+
 # Environment → chip role (label text comes from core.bottle)
 ENV_CHIP_ROLES = {
     "gaming": "chipGaming",
@@ -292,8 +305,9 @@ class MainWindow(QMainWindow):
         file_menu.addAction(import_action)
 
         file_menu.addSeparator()
-        download_action = QAction("下载基础文件", self)
-        download_action.triggered.connect(self.download_base_files)
+        download_action = QAction("下载组件文件（不安装）", self)
+        download_action.setToolTip("只把组件文件取回本机缓存，不碰任何容器")
+        download_action.triggered.connect(self.prefetch_base_files)
         file_menu.addAction(download_action)
 
         file_menu.addSeparator()
@@ -319,6 +333,20 @@ class MainWindow(QMainWindow):
         reg_action = QAction("注册表编辑器 (regedit)", self)
         reg_action.triggered.connect(self.open_regedit)
         tools_menu.addAction(reg_action)
+
+        tools_menu.addSeparator()
+        missing_action = QAction("检查缺失组件", self)
+        missing_action.setToolTip(
+            "重新询问要安装哪些缺失的组件（即使之前选过不再提示）")
+        missing_action.triggered.connect(
+            lambda: self.check_components_completeness(force=True))
+        tools_menu.addAction(missing_action)
+
+        sandbox_action = QAction("编译沙箱运行时…", self)
+        sandbox_action.setToolTip(
+            "构建并安装 flatpak 沙箱运行时（需要 flatpak，约 1~3 分钟）")
+        sandbox_action.triggered.connect(self.build_sandbox_runtime)
+        tools_menu.addAction(sandbox_action)
 
         tools_menu.addSeparator()
         kill_action = QAction("终止所有 Wine 进程", self)
@@ -465,6 +493,21 @@ class MainWindow(QMainWindow):
                             f"容器 '{name}' 创建失败。\n{error or '详情见终端输出。'}")
                     self.status_bar.showMessage("创建容器失败")
                     return
+                # A prefix built by a Wine without its i386 half is born
+                # broken: 64-bit programs run, everything 32-bit fails later
+                # with c0000135. Say so before spending 15 minutes preinstalling
+                # components into it.
+                state = bottle.wine.prefix_32bit_state(str(bottle.path))
+                if state in ("no_wine32", "broken_prefix"):
+                    reason = ("所选 Wine 不带 32 位（i386）组件"
+                              if state == "no_wine32"
+                              else "这个前缀里的 syswow64 只有几个文件")
+                    QMessageBox.warning(
+                        self, "32 位支持不完整",
+                        f"容器「{bottle.name}」已建好，但{reason}，"
+                        "32 位程序和 .NET / VC++ 安装会以 error c0000135 失败。\n\n"
+                        "到该容器「组件」页可用「补齐 32 位支持」或"
+                        "「修复 32 位半边」一键处理。")
                 if preinstall and not from_template:
                     self.start_bottle_prep(bottle)
                 elif from_template:
@@ -564,15 +607,22 @@ class MainWindow(QMainWindow):
         if dialog.exec_():
             self.config.mark_first_run_done()
             if dialog.download_base:
-                self.download_base_files()
+                self.prefetch_base_files()
+            if dialog.build_sandbox:
+                self.build_sandbox_runtime()
 
-    def check_components_completeness(self):
+    def check_components_completeness(self, force: bool = False):
         """Prompt only when the current bottle lacks fonts or .NET Framework.
 
         The old check fired whenever fewer than three components of *any*
         kind were recorded, which both missed real gaps (a bottle with three
         unrelated components) and nagged about bottles that already had the
         important ones.
+
+        Answering the prompt once is final: the components asked about are
+        recorded on the bottle, so a half-finished install no longer brings
+        the dialog back on every start. 「工具 → 检查缺失组件」 (force=True)
+        is the way to ask again on purpose.
         """
         current = self.bottle_list.currentItem()
         name = current.data(Qt.UserRole) if current else ""
@@ -584,8 +634,7 @@ class MainWindow(QMainWindow):
         if bottle is None:
             return
 
-        needed = [component for component in REQUIRED_COMPONENTS
-                  if component not in bottle.installed_components]
+        needed = components_to_ask(bottle, force)
         if not needed:
             return
 
@@ -601,6 +650,7 @@ class MainWindow(QMainWindow):
                 f"容器「{bottle.name}」缺少：{labels}\n\n"
                 "该容器运行在 flatpak 沙箱中，组件需要在容器「运行环境」"
                 "切换到「宿主机」后安装，装完可以再切回沙箱。")
+            bottle.decline_components(needed)
             return
 
         reply = QMessageBox.question(
@@ -610,6 +660,8 @@ class MainWindow(QMainWindow):
             "（.NET Framework 4.8 安装时间较长，可稍后继续使用其他功能）",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes
         )
+        # Asked once, answered once — install or not, do not nag again.
+        bottle.decline_components(needed)
         if reply == QMessageBox.Yes:
             self.install_missing_components([(bottle, needed)])
 
@@ -703,95 +755,159 @@ class MainWindow(QMainWindow):
         else:
             self.status_bar.showMessage("部分推荐组件安装失败，可在容器组件页重试")
 
-    def download_base_files(self):
-        """Download base files into the currently selected bottle."""
+    def prefetch_base_files(self):
+        """Fetch component archives into the local cache — no bottle needed.
+
+        First run used to install these straight into whichever bottle was
+        selected: it required a bottle to exist, nagged to pick one, and could
+        fill a container the user never chose. Downloading is all first run can
+        honestly do on its own; installing stays on the bottle's 组件 page.
+        """
         from PyQt5.QtCore import QThread, pyqtSignal
 
-        bottle = None
-        current = self.bottle_list.currentItem()
-        if current:
-            name = current.data(Qt.UserRole)
-            bottle = self.bottle_manager.get_bottle(name)
+        names = ComponentManager.base_components()
+        manager = self.component_manager
 
-        if not bottle:
-            QMessageBox.information(self, "提示",
-                "请先在左侧选择一个容器，再安装组件。")
-            return
-
-        installed = set(bottle.installed_components)
-        to_install = [(n, i) for n, i in COMPONENT_MAP.items()
-                      if n not in installed and not i.get("skip_in_base")]
-
-        if not to_install:
-            QMessageBox.information(self, "提示",
-                "所选容器已安装所有基础组件。")
-            return
-
-        class InstallThread(QThread):
+        class PrefetchThread(QThread):
             progress = pyqtSignal(int, int)
-            # ok, cancelled
-            finished = pyqtSignal(bool, bool)
             status = pyqtSignal(str)
+            # [(label, ok, message)]
+            finished_sig = pyqtSignal(list)
 
-            def __init__(self, component_manager, bottle_path, components, bottle,
-                         cancel_event):
+            def __init__(self, manager, names, cancel_event):
                 super().__init__()
-                self.component_manager = component_manager
-                self.bottle_path = bottle_path
-                self.components = components
-                self.bottle = bottle
-                self.cancel_event = cancel_event
-                self.failed_components = []
-                self.cancelled = False
+                self._manager = manager
+                self._names = names
+                self._cancel_event = cancel_event
 
             def run(self):
-                total = len(self.components)
-                for i, (name, info) in enumerate(self.components):
-                    if self.cancel_event.is_set():
-                        self.cancelled = True
+                results = []
+                total = len(self._names)
+                for index, name in enumerate(self._names):
+                    if self._cancel_event.is_set():
                         break
-                    self.status.emit(f"正在安装 {info['label']}...")
-                    self.progress.emit(int(i * 100 / total), 100)
+                    label = COMPONENT_MAP.get(name, {}).get("label", name)
 
-                    def on_progress(v, t, m=None):
-                        self.progress.emit(v, t)
-                        if m:
-                            self.status.emit(m)
+                    def on_progress(value, _total, message=None):
+                        self.progress.emit(
+                            int((index + (value or 0) / 100) * 100 / total), 100)
+                        if message:
+                            self.status.emit(f"{label}: {message}")
 
-                    ok, error_log, overrides, files = self.component_manager.install(
-                        name, self.bottle_path, on_progress,
-                        cancel_event=self.cancel_event)
-                    if ok:
-                        self.status.emit(f"{info['label']} 安装完成")
-                        if self.bottle:
-                            self.bottle.add_component(name)
-                            for dll, mode in (overrides or {}).items():
-                                self.bottle.set_dll_override(dll, mode)
-                            self.bottle.set_component_record(
-                                name, files or [], overrides or {})
-                    elif self.cancel_event.is_set():
-                        self.cancelled = True
+                    ok, message = self._manager.prefetch(
+                        name, on_progress, self._cancel_event)
+                    results.append((label, ok, message))
+                    if self._cancel_event.is_set():
                         break
-                    else:
-                        self.status.emit(f"{info['label']} 安装失败: {error_log[:100] if error_log else '无详细输出'}")
-                        self.failed_components.append(name)
-                if not self.cancelled:
-                    self.progress.emit(100, 100)
-                self.finished.emit(len(self.failed_components) == 0, self.cancelled)
+                self.progress.emit(100, 100)
+                self.finished_sig.emit(results)
 
-        bottle_path = str(bottle.path)
         self._base_cancel_event = threading.Event()
-        self.thread = InstallThread(
-            self.component_manager, bottle_path, to_install, bottle,
-            self._base_cancel_event)
-        self.thread.progress.connect(self.progress_bar.setValue)
-        self.thread.finished.connect(
-            lambda ok, cancelled: self.on_download_finished(ok, cancelled))
-        self.thread.status.connect(self.status_bar.showMessage)
+        self._prefetch_thread = PrefetchThread(manager, names,
+                                               self._base_cancel_event)
+        self._prefetch_thread.progress.connect(self.progress_bar.setValue)
+        self._prefetch_thread.status.connect(self.status_bar.showMessage)
+        self._prefetch_thread.finished_sig.connect(self.on_prefetch_finished)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
         self.progress_bar.setVisible(True)
-        self.cancel_base_btn.setEnabled(True)
         self.cancel_base_btn.setVisible(True)
-        self.thread.start()
+        self.status_bar.showMessage("正在下载组件文件到本机缓存（不安装）…")
+        self._prefetch_thread.start()
+
+    def on_prefetch_finished(self, results: list):
+        """Summarise the cache download; failures stay retryable."""
+        self.progress_bar.setVisible(False)
+        self.cancel_base_btn.setVisible(False)
+        self.cancel_base_btn.setEnabled(True)
+        if not results:
+            self.status_bar.showMessage("已取消下载")
+            return
+        failed = [(label, message) for label, ok, message in results if not ok]
+        deferred = [label for label, ok, message in results
+                    if ok and "winetricks" in message]
+        ready = len(results) - len(failed) - len(deferred)
+        summary = f"组件文件已缓存 {ready} 项"
+        if deferred:
+            summary += f"，{'、'.join(deferred)} 将在安装时由 winetricks 下载"
+        if failed:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("部分组件下载失败")
+            box.setText(summary)
+            box.setInformativeText("；".join(
+                f"{label}: {message[:80]}" for label, message in failed))
+            box.setStandardButtons(QMessageBox.Ok)
+            box.exec_()
+            self.status_bar.showMessage("部分组件文件下载失败，可重试")
+        else:
+            self.status_bar.showMessage(summary + "，可在容器「组件」页安装", 8000)
+
+    def build_sandbox_runtime(self):
+        """Build and install the flatpak sandbox runtime off the GUI thread."""
+        from PyQt5.QtCore import QThread, pyqtSignal
+        from ..core import sandbox
+
+        if not sandbox.flatpak_installed():
+            QMessageBox.warning(
+                self, "无法编译沙箱运行时",
+                "未安装 flatpak。先装 flatpak（Debian/Ubuntu："
+                "sudo apt install flatpak），再执行本操作。")
+            return
+        reply = QMessageBox.question(
+            self, "编译沙箱运行时",
+            "这会构建并安装一个很小的 flatpak 应用作为沙箱运行时"
+            "（缺 32 位图形扩展时还会顺带装它们），耗时约 1~3 分钟。\n\n"
+            "确定现在执行吗？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if reply != QMessageBox.Yes:
+            return
+
+        class SandboxThread(QThread):
+            status = pyqtSignal(str)
+            finished_sig = pyqtSignal(bool, str)
+
+            def __init__(self, cancel_event):
+                super().__init__()
+                self._cancel_event = cancel_event
+
+            def run(self):
+                ok, message = sandbox.build_runtime(
+                    progress_callback=self.status.emit,
+                    cancel_event=self._cancel_event)
+                self.finished_sig.emit(ok, message)
+
+        self._base_cancel_event = threading.Event()
+        self._sandbox_thread = SandboxThread(self._base_cancel_event)
+        self._sandbox_thread.status.connect(self.status_bar.showMessage)
+        self._sandbox_thread.finished_sig.connect(
+            self.on_sandbox_build_finished)
+        # The build reports lines, not percentages: a busy bar is honest.
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setVisible(True)
+        self.cancel_base_btn.setVisible(True)
+        self.status_bar.showMessage("正在编译沙箱运行时…")
+        self._sandbox_thread.start()
+
+    def on_sandbox_build_finished(self, ok: bool, message: str):
+        """Report the sandbox build and restore the bar's range."""
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setVisible(False)
+        self.cancel_base_btn.setVisible(False)
+        self.cancel_base_btn.setEnabled(True)
+        if ok:
+            QMessageBox.information(
+                self, "沙箱运行时已就绪",
+                "沙箱运行时已安装。新建容器时选「flatpak 沙箱」即可使用；"
+                "宿主图形栈跑不动的老游戏走这条路。")
+            self.status_bar.showMessage("沙箱运行时已安装")
+        else:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("编译沙箱运行时失败")
+            box.setText(message or "构建失败")
+            box.exec_()
+            self.status_bar.showMessage("沙箱运行时编译失败")
 
     def start_bottle_prep(self, bottle):
         """Install the default components into a fresh bottle, then template it."""
@@ -853,26 +969,13 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage(message)
 
     def cancel_base_download(self):
-        """Ask the running bulk install (base files or bottle prep) to stop."""
+        """Ask the running bulk job (cache download, install or build) to stop."""
         for attr in ("_base_cancel_event", "_prep_cancel_event"):
             event = getattr(self, attr, None)
             if event and not event.is_set():
                 event.set()
         self.cancel_base_btn.setEnabled(False)
         self.status_bar.showMessage("正在取消...")
-
-    def on_download_finished(self, success: bool, cancelled: bool = False):
-        """Handle download completion."""
-        self.progress_bar.setVisible(False)
-        self.cancel_base_btn.setVisible(False)
-        self.cancel_base_btn.setEnabled(True)
-        if cancelled:
-            self.status_bar.showMessage("已取消下载")
-        elif success:
-            self.status_bar.showMessage("基础文件下载完成")
-        else:
-            QMessageBox.warning(self, "下载提示",
-                                "部分文件下载失败，可稍后重试。")
 
     def show_about(self):
         """Show about dialog."""
@@ -899,7 +1002,7 @@ class MainWindow(QMainWindow):
         title.setAlignment(Qt.AlignCenter)
         layout.addWidget(title)
 
-        version = QLabel("版本 1.3.5 · Wine 容器管理器")
+        version = QLabel("版本 1.3.7 · Wine 容器管理器")
         version.setObjectName("muted")
         version.setAlignment(Qt.AlignCenter)
         layout.addWidget(version)
