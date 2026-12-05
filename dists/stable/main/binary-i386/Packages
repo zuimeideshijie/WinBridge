@@ -288,6 +288,30 @@ Description: Wine bottle manager with a modern Qt interface
 
 Package: winbridge
 Architecture: all
+Version: 1.3.7
+Priority: optional
+Section: utils
+Maintainer: zuimeideshijie <zuimeideshijie@zuimeideshijie.zuimeideshijie.com>
+Installed-Size: 4056
+Depends: python3 (>= 3.8), python3-pyqt5, cabextract, p7zip-full, curl, zstd, xdg-utils
+Recommends: wine | wine64 | wine-stable, imagemagick, glib2.0-bin, desktop-file-utils
+Filename: pool/main/winbridge_1.3.7_all.deb
+Size: 448036
+MD5sum: 82de3e9019f6b14826a83f8cc396e5e4
+SHA1: 6997ea1878a4f9deda5c1e08e98f069456c79e3f
+SHA256: 64ea83ff4814ef67c087ba179f96febc572150660fcd8d1fb3e08d135f85189f
+SHA512: c572f64a95fa0fb90c594e44977d53f9b083b68f0366097ccbc76e3c3c6327527e9aa289768815257cabb356e25ebe9ad3cfd4bc31bf960ea1d771643a5b84fc
+Homepage: https://gitcode.com/2503_90323139/WinBridge
+Description: Wine bottle manager with a modern Qt interface
+ WinBridge creates and manages Wine prefixes (bottles), installs common
+ Windows components (vcrun, dotnet, DXVK, VKD3D, FAudio, fonts) and launches
+ Windows applications from a per-bottle shortcut list.
+ .
+ Downloads are routed through GitHub mirrors by default and Microsoft
+ redistributables are fetched directly.
+
+Package: winbridge
+Architecture: all
 Version: 1.3
 Priority: optional
 Section: utils
