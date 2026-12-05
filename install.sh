@@ -26,6 +26,8 @@ $GITHUB_RAW
 BASE_URL="${WINBRIDGE_APT_BASE:-}"
 BASE_URL="${BASE_URL%/}"
 CHECK_ONLY="${CHECK_ONLY:-0}"
+WINE32="${WINBRIDGE_WINE32:-1}"
+WINE32_ONLY="${WINE32_ONLY:-0}"
 SOURCE_FILE=/etc/apt/sources.list.d/winbridge.list
 KEYRING=/usr/share/keyrings/winbridge-archive-keyring.gpg
 
@@ -33,9 +35,11 @@ usage() {
     cat <<EOF
 用法: sudo bash install.sh [--base URL]
 
-  --base URL   使用自定义 APT 源根地址（默认 Gitee，失败再试 GitHub 镜像链）
-  --check      只探测各镜像是否已同步，打印可用源后退出（不安装）
-  -h, --help   显示帮助
+  --base URL       使用自定义 APT 源根地址（默认 Gitee，失败再试 GitHub 镜像链）
+  --check          只探测各镜像是否已同步，打印可用源后退出（不安装）
+  --check-wine32   只检查 32 位 Wine 支持（i386 架构与 wine32），打印结果后退出
+  --no-wine32      安装时跳过 32 位 Wine 检查与补齐
+  -h, --help       显示帮助
 EOF
 }
 
@@ -52,6 +56,14 @@ while [ "$#" -gt 0 ]; do
             ;;
         --check)
             CHECK_ONLY=1
+            shift
+            ;;
+        --check-wine32)
+            WINE32_ONLY=1
+            shift
+            ;;
+        --no-wine32)
+            WINE32=0
             shift
             ;;
         -h|--help)
@@ -94,7 +106,9 @@ case "$ARCH" in
     *) die "当前仓库只提供 amd64/i386 索引，检测到 $ARCH" ;;
 esac
 
-if [ "$CHECK_ONLY" = "1" ]; then
+# 只读检查不要索要密码：--check 与 --check-wine32 全程只读状态，
+# 真正会改系统的路径才走 sudo 授权。
+if [ "$CHECK_ONLY" = "1" ] || [ "$WINE32_ONLY" = "1" ]; then
     SUDO=
 elif [ "$(id -u)" -ne 0 ]; then
     command -v sudo >/dev/null 2>&1 || die "需要 root 或 sudo 权限"
@@ -119,6 +133,143 @@ download() {
         wget -q -T 30 -O "$2" "$1"
     fi
 }
+
+# ---- 32 位 Wine 支持 ----------------------------------------------------
+# Debian/Ubuntu 把 Wine 拆成 wine64 与 wine32:i386 两半。只装前者时 win64 容器
+# 照样能建、64 位程序照跑，但任何 32 位负载（.NET 4.8、VC++ 安装器、DirectX 的
+# 32 位文件、32 位老游戏）都在 syswow64 里崩：
+#   wine: failed to load L"\\??\\C:\windows\syswow64\ntdll.dll
+#   error c0000135
+# 所以这里检查 i386 架构与 wine32，缺就补上。
+I386_PAYLOAD_DIRS="${WINBRIDGE_I386_PAYLOAD_DIRS:-
+/usr/lib/i386-linux-gnu/wine/i386-windows
+/usr/lib32/wine/i386-windows
+/usr/lib/wine/i386-windows
+}"
+
+has_i386_arch() {
+    dpkg --print-foreign-architectures 2>/dev/null | grep -qx i386
+}
+
+i386_payload_dir() {
+    for dir in $I386_PAYLOAD_DIRS; do
+        if [ -f "${dir}/ntdll.dll" ]; then
+            printf '%s\n' "$dir"
+            return 0
+        fi
+    done
+    return 1
+}
+
+distro_wine_installed() {
+    local package
+    for package in wine64 wine wine32; do
+        if dpkg-query -W -f='${Status}' "$package" 2>/dev/null \
+                | grep -q 'install ok installed'; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+wine32_candidate() {
+    # Print the apt candidate version for the 32-bit half, "" when none.
+    local package version
+    for package in wine32:i386 wine32; do
+        version=$(apt-cache policy "$package" 2>/dev/null \
+            | sed -n 's/^  Candidate: //p' | head -n 1)
+        case "$version" in
+            ""|none|N/A|"(none)") ;;
+            *) printf '%s %s\n' "$package" "$version"; return 0 ;;
+        esac
+    done
+    # Non-zero means "no source has it", which callers turn into the hint.
+    return 1
+}
+
+report_wine32() {
+    # One status block for both --check and --check-wine32.
+    local dir found
+    dir=$(i386_payload_dir || true)
+    found="${dir:-}"
+    log "32 位架构 (dpkg): $(has_i386_arch && printf '已启用 i386' || printf '未启用 i386')"
+    if [ -n "$found" ]; then
+        log "32 位 Wine 组件: 已就绪（$found/ntdll.dll）"
+    else
+        log "32 位 Wine 组件: 缺失（找不到 i386-windows/ntdll.dll）"
+    fi
+    if distro_wine_installed; then
+        log "系统 Wine: 已安装"
+        if [ -z "$found" ]; then
+            log "可补齐: $(wine32_candidate || printf '源里没有 wine32')"
+        fi
+    else
+        log "系统 Wine: 未安装（用 WinBridge 下载的运行时时可忽略本项）"
+    fi
+}
+
+ensure_wine32() {
+    # Add the i386 architecture and install wine32 when the payload is gone.
+    local dir package version
+    dir=$(i386_payload_dir || true)
+    if [ -n "$dir" ]; then
+        log "32 位 Wine 支持已就绪（$dir）"
+        if ! has_i386_arch; then
+            warn "已有 32 位组件但 dpkg 未启用 i386 架构，通常无害"
+        fi
+        return 0
+    fi
+    if ! distro_wine_installed; then
+        log "未检测到系统 Wine（wine64/wine），跳过 32 位补齐"
+        log "如果容器用的是 WinBridge 下载的运行时，请改用自带 32 位的版本"
+        return 0
+    fi
+    log "检测到系统 Wine 缺少 32 位组件，开始补齐..."
+
+    if ! has_i386_arch; then
+        log "启用 i386 架构: dpkg --add-architecture i386"
+        $SUDO dpkg --add-architecture i386 \
+            || { warn "dpkg --add-architecture i386 失败，跳过 32 位补齐"; return 0; }
+        log "刷新 APT 索引（含 i386）..."
+        $SUDO apt-get update \
+            || warn "apt-get update 有源失败，仍继续尝试安装 wine32"
+    fi
+
+    set -- $(wine32_candidate || true)
+    package="${1:-}"
+    version="${2:-}"
+    if [ -z "$package" ]; then
+        # The architecture had to be enabled before apt could answer, so say
+        # plainly what changed and what is still missing.
+        warn "已启用 i386 架构，但 APT 源里没有 wine32 的候选版本，无法自动补齐"
+        warn "手动处理：确认所用镜像源包含 i386（官方源默认都有），"
+        warn "或改用自带 32 位的 Wine 运行时"
+        return 0
+    fi
+
+    log "安装 $package ($version)..."
+    if ! $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y "$package"; then
+        warn "安装 $package 失败，可稍后手动执行：sudo apt install -y $package"
+        return 0
+    fi
+
+    dir=$(i386_payload_dir || true)
+    if [ -n "$dir" ]; then
+        log "32 位 Wine 支持已补齐（$dir）"
+    else
+        warn "$package 已安装但仍未找到 i386-windows/ntdll.dll，请检查 Wine 版本"
+    fi
+    return 0
+}
+
+if [ "$WINE32_ONLY" = "1" ]; then
+    report_wine32
+    exit 0
+fi
+
+if [ "$CHECK_ONLY" = "1" ]; then
+    report_wine32
+fi
 
 # Flat archive: <base>/Packages is the only index we depend on. A dists-style
 # repo needs Release, and every mirror caches each path separately — a stale
@@ -259,3 +410,9 @@ fi
 log "安装完成: winbridge $VERSION"
 log "源: $BASE_URL"
 log "启动命令: winbridge"
+
+if [ "$WINE32" = "1" ]; then
+    ensure_wine32
+else
+    log "已按 --no-wine32 跳过 32 位 Wine 检查"
+fi
