@@ -88,8 +88,8 @@ class Prefix32RepairTests(unittest.TestCase):
         prefix = self.prefix
 
         def run_cmd(_self, bottle_path, args, timeout=None, **_kwargs):
-            self.calls.append(list(args))
-            if "wineboot" in args[0]:
+            self.calls.append(args)
+            if "wineboot" in args:
                 syswow64 = (Path(bottle_path) / "drive_c" / "windows"
                             / "syswow64")
                 syswow64.mkdir(parents=True, exist_ok=True)
@@ -111,9 +111,9 @@ class Prefix32RepairTests(unittest.TestCase):
 
         self.assertTrue(ok, message)
         self.assertEqual(killed, [self.prefix])
-        self.assertIn(["wineboot", "-u"], self.calls)
+        self.assertIn("wineboot -u", self.calls)
         # proof of 32-bit: the syswow64 cmd.exe, not the 64-bit one
-        self.assertIn("syswow64", self.calls[-1][0])
+        self.assertIn("syswow64", self.calls[-1])
         self.assertIn("300 个文件", message)
 
     def test_reports_when_the_32bit_process_still_fails(self):
@@ -136,11 +136,15 @@ class Prefix32RepairTests(unittest.TestCase):
             return fake_result(0)
 
         with mock.patch.object(Wine, "kill", return_value=None), \
-             mock.patch.object(Wine, "run_cmd", run_cmd):
+             mock.patch.object(Wine, "run_cmd", run_cmd), \
+             mock.patch.object(
+                 Wine, "_copy_syswow64_from_fresh_prefix",
+                 return_value=(0, "临时前缀也没有 syswow64，"
+                                  "请改用自带 32 位的运行时或新建容器")):
             ok, message = self.wine.repair_32bit_prefix(self.prefix)
 
         self.assertFalse(ok)
-        self.assertIn("新建一个容器", message)
+        self.assertIn("新建容器", message)
 
     def test_refuses_without_a_prefix(self):
         ok, message = self.wine.repair_32bit_prefix(str(self.root / "none"))
@@ -157,6 +161,70 @@ class Prefix32RepairTests(unittest.TestCase):
         self.assertEqual(message, "已取消")
         kill.assert_not_called()
         self.assertTrue(Path(self.prefix).exists())
+
+
+    def test_missing_syswow64_is_copied_from_a_fresh_prefix(self):
+        """wineboot -u will not re-lay syswow64 on an existing prefix."""
+        self.prefix = make_prefix(self.root, syswow64_files=5)
+
+        def run_cmd(_self, bottle_path, args, timeout=None, **_kwargs):
+            self.calls.append(args)
+            if "wineboot" in args:
+                return fake_result(0)          # 什么都不铺
+            return fake_result(0, "ok32\n")
+
+        def copy(_self, bottle_path, progress_callback=None,
+                 cancel_event=None):
+            syswow64 = Path(bottle_path) / "drive_c" / "windows" / "syswow64"
+            syswow64.mkdir(parents=True, exist_ok=True)
+            (syswow64 / "ntdll.dll").write_text("x")
+            for index in range(299):
+                (syswow64 / f"f{index}.dll").write_text("x")
+            return 300, ""
+
+        with mock.patch.object(Wine, "kill", return_value=None), \
+             mock.patch.object(Wine, "run_cmd", run_cmd), \
+             mock.patch.object(Wine, "_copy_syswow64_from_fresh_prefix",
+                               copy):
+            ok, message = self.wine.repair_32bit_prefix(self.prefix)
+
+        self.assertTrue(ok, message)
+        self.assertIn("300 个文件", message)
+        self.assertIn("syswow64", self.calls[-1])
+
+    def test_copy_fills_only_missing_system32_files(self):
+        """DXVK / VC++ DLLs already in system32 must not be overwritten."""
+        prefix = Path(self.tmp.name) / "copycase"
+        windows = prefix / "drive_c" / "windows"
+        (windows / "system32").mkdir(parents=True)
+        (windows / "syswow64").mkdir()
+        (windows / "user.reg").write_text("")
+        (prefix / "user.reg").write_text("#arch=win64\n")
+        (prefix / "system.reg").write_text("")
+        (windows / "system32" / "d3d9.dll").write_text("dxvk-built")
+
+        def fake_run(cmd, env=None, **kwargs):
+            fresh = Path(env["WINEPREFIX"])
+            syswow64 = fresh / "drive_c" / "windows" / "syswow64"
+            system32 = fresh / "drive_c" / "windows" / "system32"
+            syswow64.mkdir(parents=True, exist_ok=True)
+            system32.mkdir(parents=True, exist_ok=True)
+            (syswow64 / "ntdll.dll").write_text("builtin")
+            (syswow64 / "kernel32.dll").write_text("builtin")
+            (system32 / "ntdll.dll").write_text("builtin")
+            (system32 / "d3d9.dll").write_text("builtin")
+            return fake_result(0)
+
+        wine = Wine("/usr/bin/wine")
+        with mock.patch("subprocess.run", fake_run):
+            copied, problem = wine._copy_syswow64_from_fresh_prefix(str(prefix))
+
+        self.assertEqual(problem, "")
+        self.assertGreaterEqual(copied, 3)
+        self.assertTrue((windows / "syswow64" / "ntdll.dll").is_file())
+        self.assertEqual((windows / "system32" / "d3d9.dll").read_text(),
+                         "dxvk-built")     # 没被覆盖
+        self.assertTrue((windows / "system32" / "ntdll.dll").is_file())
 
 
 class PrefetchTests(unittest.TestCase):
@@ -182,10 +250,25 @@ class PrefetchTests(unittest.TestCase):
         self.verify_patch = mock.patch.object(
             ComponentManager, "_verify_file",
             staticmethod(lambda path: (Path(path).stat().st_size > 10, "")))
+        # The fake files cannot match a real release hash.
+        self.pin_patch = mock.patch.object(
+            ComponentManager, "_pinned_ok", lambda _self, _p, _e: True)
         self.download_patch.start()
         self.verify_patch.start()
+        self.pin_patch.start()
         self.addCleanup(self.download_patch.stop)
         self.addCleanup(self.verify_patch.stop)
+        self.addCleanup(self.pin_patch.stop)
+
+    def test_a_hash_mismatch_is_discarded(self):
+        """A mirror serving something else must not leave a usable file."""
+        with mock.patch.object(ComponentManager, "_pinned_ok",
+                               lambda _self, _p, _e: False):
+            ok, message = self.manager.prefetch("dxvk")
+        self.assertFalse(ok)
+        self.assertIn("校验值", message)
+        cache = self.root / "cache" / "dxvk" / "dxvk-2.7.1.tar.gz"
+        self.assertFalse(cache.exists())
 
     def test_base_list_skips_unreachable_components(self):
         names = ComponentManager.base_components()
@@ -219,10 +302,19 @@ class PrefetchTests(unittest.TestCase):
         self.manager.prefetch("dxvk")
         self.assertEqual(len(self.downloaded), count + 1)
 
-    def test_winetricks_components_are_deferred_not_faked(self):
-        """winetricks owns those URLs; running it would install."""
-        count = len(self.downloaded)
+    def test_winetricks_payloads_with_known_urls_are_downloaded(self):
+        """.NET/host payloads are the slowest part, so "只下载" must cover them."""
         ok, message = self.manager.prefetch("dotnet48")
+        self.assertTrue(ok)
+        self.assertIn("下载完成", message)
+        self.assertEqual(sorted(Path(path).name for path in self.downloaded),
+                         ["dotNetFx40_Full_x86_x64.exe",
+                          "ndp48-x86-x64-allos-enu.exe"])
+
+    def test_components_winetricks_owns_entirely_are_deferred(self):
+        """No URL of our own and no winetricks_files: install-time only."""
+        count = len(self.downloaded)
+        ok, message = self.manager.prefetch("corefonts")
         self.assertTrue(ok)
         self.assertIn("winetricks", message)
         self.assertEqual(len(self.downloaded), count)

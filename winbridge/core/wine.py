@@ -439,21 +439,29 @@ class Wine:
 
         report(45, "正在重建 32 位系统文件（wineboot -u）...")
         try:
-            self.run_cmd(bottle_path, ["wineboot", "-u"], timeout=300)
+            self.run_cmd(bottle_path, "wineboot -u", timeout=300)
         except Exception as error:  # noqa: BLE001 - surfaced to the dialog
             return False, f"wineboot 执行失败：{error}"
 
         if not syswow64.is_dir():
-            return False, ("wineboot 没有重新生成 syswow64，"
-                           "这个前缀救不回来，建议新建一个容器")
-
-        report(75, "正在验证 32 位程序能否启动...")
+            # `wineboot -u` only lays syswow64 down while *creating* a prefix,
+            # so an existing prefix never gets it back. Build a throwaway
+            # prefix with the same Wine and copy the 32-bit system files over.
+            report(55, "wineboot 不会重铺 syswow64，改用新建临时前缀复制…")
+            copied, problem = self._copy_syswow64_from_fresh_prefix(
+                bottle_path, progress_callback, cancel_event)
+            if problem:
+                return False, problem
+            if copied:
+                report(70, f"已从新前缀复制 {copied} 个 32 位系统文件")
         # `wine cmd` would run the 64-bit cmd.exe; the syswow64 one is the
         # only proof that 32-bit code loads.
-        result = self.run_cmd(
-            bottle_path,
-            ["C:\\windows\\syswow64\\cmd.exe", "/c", "echo", "ok32"],
-            timeout=120)
+        # run_cmd takes a command string (not argv) that goes through
+        # `bash -c`, so the DOS path uses forward slashes — backslashes would
+        # be eaten by the shell and Wine would be asked for `C:windows...`.
+        result = self.run_cmd(bottle_path,
+                              "C:/windows/syswow64/cmd.exe /c echo ok32",
+                              timeout=120)
         output = (result.stdout or "") + (result.stderr or "")
         if result.returncode != 0 or "ok32" not in output:
             detail = "\n".join(
@@ -465,6 +473,59 @@ class Wine:
         files = len(list(syswow64.iterdir())) if syswow64.exists() else 0
         report(100, "32 位半边已重建")
         return True, f"syswow64 已重新生成（{files} 个文件），32 位程序可以启动了"
+
+    def _copy_syswow64_from_fresh_prefix(self, bottle_path: str,
+                                         progress_callback=None,
+                                         cancel_event=None) -> tuple:
+        """Rebuild the prefix's 32-bit system files from a throwaway prefix.
+
+        Only files that are missing are copied into `system32`, so DLLs the
+        user installed there (DXVK, VC++ runtimes) survive; `syswow64` itself
+        is restored wholesale because a broken prefix has almost nothing in it.
+
+        Returns (copied_count, error_message).
+        """
+        with tempfile.TemporaryDirectory(prefix="winbridge-syswow64-") as temp:
+            fresh = Path(temp)
+            environment = self._base_env()
+            environment["WINEPREFIX"] = str(fresh)
+            environment["WINEARCH"] = "win64"
+            environment["WINEDLLOVERRIDES"] = "winemenubuilder.exe=d"
+            report = lambda message: (progress_callback(60, 100, message)
+                                      if progress_callback else None)
+            report("正在用同一个 Wine 建临时前缀（约 1 分钟）...")
+            try:
+                result = subprocess.run(
+                    [self.wine_path, "wineboot", "-u"], env=environment,
+                    capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=600)
+            except Exception as error:  # noqa: BLE001
+                return 0, f"临时前缀创建失败：{error}"
+            source = fresh / "drive_c" / "windows" / "syswow64"
+            if not source.is_dir() or not (source / "ntdll.dll").is_file():
+                return 0, ("临时前缀也没有 syswow64——这个 Wine 装不上 32 位半边，"
+                           "请改用自带 32 位的运行时或新建容器")
+            if cancel_event is not None and cancel_event.is_set():
+                return 0, "已取消"
+
+            target = Path(bottle_path) / "drive_c" / "windows" / "syswow64"
+            copied = 0
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+                for entry in source.iterdir():
+                    if entry.is_file():
+                        shutil.copy2(str(entry), str(target / entry.name))
+                        copied += 1
+                # system32: only fill the holes, never overwrite installed DLLs
+                system32 = Path(bottle_path) / "drive_c" / "windows" / "system32"
+                for entry in (fresh / "drive_c" / "windows" / "system32"
+                              ).iterdir():
+                    if entry.is_file() and not (system32 / entry.name).exists():
+                        shutil.copy2(str(entry), str(system32 / entry.name))
+                        copied += 1
+            except OSError as error:
+                return copied, f"复制 32 位系统文件失败：{error}"
+            return copied, ""
 
     def get_prefix_arch(self, bottle_path: str) -> str:
         """Detect bottle architecture."""

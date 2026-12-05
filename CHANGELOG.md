@@ -1,5 +1,122 @@
 # 更新日志
 
+## [1.3.10] - 2026-12-05
+
+### 组件安装的健壮性与安全
+
+按「把组件安装链路从头读一遍」的评审逐条修了能复现的问题：
+
+- **取消不再被吞成「失败：」**：`_install_via_winetricks` /
+  `_install_precompiled_tarball` 里 `except Exception` 把 `InstallCancelled`
+  一起吃了，日志里只剩空原因；现在两者都先 `except InstallCancelled: raise`，
+  由 `install()` 统一返回「已取消」
+- **取消 / 超时按进程组终止**：winetricks 以 `start_new_session=True` 启动，
+  取消或空闲超时用 `os.killpg`（先 TERM 后 KILL），不再只杀 bash 脚本本身而
+  留下 msiexec / wine / wineserver 继续写前缀；VC++ redist 的超时也改走
+  `_run_grouped()`，同样整组清理
+- **只记录本组件写入的 DLL 覆盖**：winetricks 分支安装前快照
+  `HKCU\Software\Wine\DllOverrides`，装完只记录差异（`_override_diff`）。
+  以前把整个键回读，导致卸载 corefonts 会把 DXVK 的 dxgi 覆盖一并删掉
+- **预置 MSI 损坏时真的会重新下载**：`_install_msi_assets` 之前校验失败就
+  `unlink()` + 返回失败，而 deb 里的预置是只读的、删不掉；现在改为下载一份到
+  用户缓存并校验后使用
+- **「只下载」覆盖到 .NET 的大文件**：`prefetch()` 现在也处理
+  `winetricks_files`，dotnet48 的两个包（dotnet40 + ndp48，各 100MB+）
+  会在首次启动时一并取回；纯 winetricks 组件的（字体等）仍如实说明「安装时下载」
+- **DirectX redist 不再被 32 位检查误拦**：它只用 cabextract 复制文件，不需要
+  32 位 Wine，`runs_installer` 现在把它和 precompiled_tarball 一起排除
+
+### cjkfonts 装不上的回归修复
+
+- **字体组件的两个大包改由 WinBridge 自己下载**：`cjkfonts` 原来靠 winetricks 用
+  单连接 curl 从 GitHub 拉 `SourceHanSans.ttc.zip`（20MB+），CN 网络下很容易卡住
+  不动、进而撞上空闲超时。现在给它配了 `winetricks_files`（sourcehansans 与
+  unifont，均带官方 sha256），走现有的镜像链 + 分片下载器取到
+  `cache/winetricks/<pkg>/`，winetricks 直接复用；「文件 → 下载组件文件（不安装）」
+  也会顺带把它们下好
+- **前置检查改为看「前缀能不能跑 32 位」，而不只是 Wine 有没有 wine32**：实测
+  winetricks 在 win64 前缀上每次注册字体都会同时调用
+  `C:\windows\regedit.exe` **和** `C:\windows\syswow64\regedit.exe`
+  （`w_try_regedit` 两种都跑），所以字体组件确实需要 32 位半边。之前给
+  `cjkfonts` / `corefonts` / `gdiplus` / `riched20` 标 `needs_32bit: False` 是错的，
+  已全部撤回（只有走 `direct` 复制路径的 `allfonts` 保留 False）。
+  现在 `_32bit_blocker` 分两种情况给出可执行的下一步：
+  - Wine 自身没有 i386 → 提示装 `wine32:i386`（组件页「补齐 32 位支持」）
+  - Wine 有、但**这个前缀是在装 wine32 之前建的**（syswow64 只剩几个文件）→
+    直接说「点『修复 32 位半边』重建后再试，修不好就新建容器」，
+    不再放 winetricks 去跑到一半留下 `recvmsg` 让人猜
+- **cjkfonts 的空闲超时放宽到 1800 秒**：它会串行启动约 80 次 `wine regedit`，
+  且 `WINEDEBUG=-all` 期间几乎没输出，300 秒很容易误判成卡死
+- **winetricks 的完整输出落盘**：界面只保留最后 20 行错误，现在整段输出写到
+  `<数据目录>/logs/component-<组件>-<时间>.log`，失败提示里带上该路径
+- **超时不再被误报成「会话断开」**：进程组被我们终止后，wine 客户端会打
+  `recvmsg`，以前会触发「Wine 会话在安装过程中断开」的提示；现在以「安装超时」
+  开头的失败直接原样返回。会话提示本身也改成给出真实路径的
+  `WINEPREFIX=<该容器> wineserver -k`（不再用占位符），并说明「只有一行 recvmsg
+  时请把完整日志发我」
+- **字体文件纳入卸载记录**：字体类组件安装后按 `Fonts/` 目录差异记录新增文件，
+  卸载时可以删掉（注册表 `Replacements` 的清理仍是后续项）
+
+### 又一批（第二份评审核对后）
+
+- **分支异常不再穿透到 Qt 线程**：`install()` 外层补了兜底 `except`（返回
+  `(False, "<组件>: <原因>")`）；`_install_precompiled_tarball` 的
+  `cache_dir.mkdir()` 也单独接住 `OSError`——原先它在该分支自己的 try 之外，
+  磁盘满或没权限会一路抛到 GUI
+- **卸载不会再删到容器外**：`_windows_relative` 失败时不再返回绝对路径
+  （`windows / "/abs/x.dll"` 会变成 `/abs/x.dll`），改为返回空串；`uninstall`
+  同时跳过空值与绝对路径记录并计入 `problems`
+- **1638（已装更高版本）不再反向覆盖**：VC++ 返回 1638 时跳过
+  `_overlay_redist_dlls`，避免把较旧包的 DLL 铺到更新的运行时上
+- **进度里的「速度」不再误判**：抽出 `_parse_speed()`，要求带 `/s` 才算速率；
+  `1.2M objects`、`x86`、curl 的尺寸列都不再显示成假速度
+- **PE 架构判定收紧**：只有 AMD64(0x8664) 算 64 位、x86(0x14c) 算 32 位，
+  ARM64/IA64 返回 None（交给调用方的安全默认），不再一律当 64 位
+
+### 「修复 32 位半边」现在真的能修好
+
+- 实测 `wineboot -u` **不会**给已存在的前缀重铺 `syswow64`（本机 wine32 已装也一样），
+  所以 1.3.7 那个按钮对旧容器基本无效。现在改为：用同一个 Wine 建一个临时前缀 →
+  把它的 `syswow64` 整体拷回 → `system32` **只补缺失文件**（不覆盖 DXVK / VC++
+  已装的 DLL）→ 再用 `C:\windows\syswow64\cmd.exe` 实跑验证
+- 顺带修掉验证命令的两个传参 bug：`run_cmd` 要的是命令字符串而不是 argv 列表
+  （传列表会被拼成 `"[C:\windows\syswow64\cmd.exe," 这种畸形参数）；而这个字符串
+  最终是交给 `bash -c` 的，反斜杠会被 shell 吃掉变成 `C:windowssyswow64cmd.exe`。
+  现在统一用 Wine 也接受的正斜杠 DOS 路径 `C:/windows/syswow64/cmd.exe`，
+  两种写法都已实测 rc=0。之前即使复制成功也会报「32 位程序仍然起不来」，
+  就是这个原因
+- 实测：把前缀 `syswow64` 削到只剩 5 个文件 → 点修复 → 复制回 830 个文件、
+  状态从 `broken_prefix` 变 `ok` → 紧接着 `cjkfonts` 安装不再被拦
+
+### 安全
+
+- **下载先验证证书**：微软 CDN 的下载改为「先按系统 CA 验证，仅在证书链错误时
+  回退到不验证」，不再对所有 MS 域名无条件关闭校验
+- **固定上游 sha256**：DXVK 2.7.1、VKD3D-PROTON 2.14.1、FAudio 20.07 与
+  DirectX Jun2010 redist 写死发布哈希，下载后核对；镜像返回别的文件会被丢弃，
+  不一致时拒绝安装（`prefetch` / 安装路径都已接入）
+- **解压加 `filter="data"`**（Python ≥3.12），阻断 tar 路径穿越；同时修掉
+  zstd 解压把 stderr 读在 tarfile 之后可能造成的管道死锁
+- **`.exe` 截断检测**：除 MZ 头外增加「小于 64 KiB 视为截断」
+
+### 其他
+
+- win32 前缀不再下载 x64 的 VC++ 包（省约 25MB）；`_bottle_arch` 改用容器
+  自己的 Wine 判断架构，不再依赖 PATH 上的默认 wine
+- 任务管理器的「真实僵尸进程」用例改为测试自己起子进程（父进程已知），
+  去掉 helper 进程带来的偶发失败，连跑 6 次稳定
+
+### 测试
+
+- 新增 `tests/test_component_robustness.py`（29 例）：取消传播、覆盖差异、
+  进程组超时、损坏预置 MSI 回退下载、tar 路径穿越、TLS 回退、32 位门控、
+  分支异常兜底、绝对路径记录拒删、1638 跳过覆盖、速度解析、PE 架构、
+  cjkfonts 预下载与 32 位要求、超时不被误报、字体文件发现、
+  wineboot 不重铺时走临时前缀复制（且不覆盖 system32 已有 DLL）、
+  缓存齐全时不再误报「要联网下载」
+- `tests/test_prefix32_prefetch.py` 增至 31 例（含哈希不符丢弃）
+- 全量 19 个测试模块连跑两轮通过
+
 ## [1.3.9] - 2026-12-05
 
 ### 问题修复

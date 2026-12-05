@@ -6,11 +6,15 @@ import json
 import os
 import re
 import select
+import shlex
 import shutil
+import signal
+import ssl
 import tarfile
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -75,19 +79,37 @@ MAX_SEGMENTS = 8
 _SEGMENT_MIN_PIECE = 1 * 1024 * 1024
 
 
+def _extract_all(tf: tarfile.TarFile, dest_dir: str):
+    """Extract an archive without letting it write outside dest_dir."""
+    if hasattr(tarfile, "data_filter"):
+        tf.extractall(dest_dir, filter="data")
+    else:  # Python < 3.12
+        tf.extractall(dest_dir)
+
+
 def _open_url(url: str, timeout: int, method: str = None,
               headers: dict = None):
-    """urlopen wrapper: MS hosts skip cert verification, others don't."""
-    request_headers = {"User-Agent": "WinBridge/1.3.9"}
+    """urlopen wrapper that verifies certificates whenever it can.
+
+    A few Microsoft CDN endpoints ship a chain some system trust stores reject;
+    those are retried without verification (the payload is an installer that
+    still has to pass its own integrity check) instead of disabling
+    verification for every download.
+    """
+    request_headers = {"User-Agent": "WinBridge/1.3.10"}
     request_headers.update(headers or {})
     request = urllib.request.Request(url, headers=request_headers, method=method)
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
-    if host in _MS_DOWNLOAD_HOSTS:
-        import ssl
+    try:
+        return urllib.request.urlopen(request, timeout=timeout)
+    except (ssl.SSLError, urllib.error.URLError) as error:
+        reason = getattr(error, "reason", error)
+        if host not in _MS_DOWNLOAD_HOSTS or not isinstance(
+                reason, (ssl.SSLError, ssl.CertificateError)):
+            raise
         return urllib.request.urlopen(
             request, timeout=timeout,
             context=ssl._create_unverified_context())
-    return urllib.request.urlopen(request, timeout=timeout)
 
 
 # Release tarballs do not agree on how the 32-bit payload directory is named:
@@ -124,7 +146,13 @@ def pe_is_64bit(path) -> Optional[bool]:
     machine = pe_machine(path)
     if machine is None:
         return None
-    return machine != _PE_X86
+    if machine == _PE_X64:
+        return True
+    if machine == _PE_X86:
+        return False
+    # ARM64/IA64 are 64-bit in plain terms but not what any of our x64
+    # payloads are; report "unknown" so callers keep their safe default.
+    return None
 
 
 # Microsoft VC++ runtime DLLs that have to be overridden to native. Without
@@ -156,6 +184,11 @@ _VCRUNTIME_DLLS = (
 )
 
 _VCRUNTIME_OVERRIDES = {name: "native,builtin" for name in _VCRUNTIME_DLLS}
+
+# A downloader's speed token; a per-second marker is required so that
+# "1.2M objects" (winetricks) is not mistaken for a transfer rate.
+_SPEED_RE = re.compile(r"(\d+(?:[,.]\d+)?)\s*([KMGT])(?:[Bb])?\s*/\s*s",
+                       re.IGNORECASE)
 
 
 # Winetricks verb → display info mapping
@@ -245,6 +278,7 @@ COMPONENT_MAP = {
             "type": "precompiled_tarball",
             "tarball_url": "https://github.com/doitsujin/dxvk/releases/download/v2.7.1/dxvk-2.7.1.tar.gz",
             "tarball_file": "dxvk-2.7.1.tar.gz",
+            "sha256": "d85ce7c79f57ecd765aaa1b9e7007cb875e6fde9f6d331df799bce73d513ce87",
             "dlls": ["dxgi", "d3d8", "d3d9", "d3d10core", "d3d11"],
         },
     },
@@ -260,6 +294,7 @@ COMPONENT_MAP = {
             "type": "precompiled_tarball",
             "tarball_url": "https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v2.14.1/vkd3d-proton-2.14.1.tar.zst",
             "tarball_file": "vkd3d-proton-2.14.1.tar.zst",
+            "sha256": "ac70ccfe01d610b51ca67a0a44e4f24f5da29c665facc0c2faf47e0818d23168",
             "dlls": ["d3d12", "d3d12core"],
         },
     },
@@ -278,6 +313,7 @@ COMPONENT_MAP = {
             "type": "precompiled_tarball",
             "tarball_url": "https://github.com/Kron4ek/FAudio-Builds/releases/download/20.07/faudio-20.07.tar.xz",
             "tarball_file": "faudio-20.07.tar.xz",
+            "sha256": "0b8a829b2450647cbc711ca8d0343e6f83cf5d87c5b49b1f5ed1d734c5b6278d",
             "all_dlls": True,
         },
     },
@@ -336,17 +372,49 @@ COMPONENT_MAP = {
         "label": "Core Fonts",
         "description": "Microsoft core web fonts (Arial, Times, etc.)",
         "verb": "corefonts",
+        # cabextract + a handful of reg calls; the cabs come from SourceForge.
+        "winetricks_idle_timeout": 900,
     },
     "cjkfonts": {
         "label": "CJK Fonts",
-        "description": "Chinese/Japanese/Korean fonts",
+        "description": ("Chinese/Japanese/Korean fonts (Source Han Sans + "
+                        "Unifont, aliased to SimSun/YaHei etc.)"),
         "verb": "cjkfonts",
+        # winetricks registers every font face through
+        # C:\windows\syswow64\regedit.exe, so the prefix really does need its
+        # 32-bit half (about 80 such calls per run).
+        # ~80 sequential `wine regedit` calls with WINEDEBUG=-all and no output.
+        "winetricks_idle_timeout": 1800,
+        "estimated_minutes": 6,
+        # winetricks would fetch these with a single curl connection from
+        # GitHub (20 MB+), which often stalls on CN networks and then trips the
+        # idle timeout. Fetch them here through the mirror chain + segmented
+        # downloader and let winetricks reuse its cache.
+        "winetricks_files": [
+            {
+                "cache_dir": "sourcehansans",
+                "file": "SourceHanSans.ttc.zip",
+                "url": ("https://github.com/adobe-fonts/source-han-sans/"
+                        "releases/download/2.004R/SourceHanSans.ttc.zip"),
+                "sha256": ("71762913042867bb1536b15e28f44e70cbb1e698eb14"
+                           "157ca0a63e8ef34ecb67"),
+            },
+            {
+                "cache_dir": "unifont",
+                "file": "unifont-13.0.06.ttf",
+                "url": ("https://unifoundry.com/pub/unifont/unifont-13.0.06/"
+                        "font-builds/unifont-13.0.06.ttf"),
+                "sha256": ("d73c0425811ffd366b0d1973e9338bac26fe7cf08576"
+                           "0a12e10c61241915e742"),
+            },
+        ],
     },
     "allfonts": {
         "label": "All Fonts",
         "description": "All common Windows fonts",
         "verb": "allfonts",
         "direct": True,
+        "needs_32bit": False,
     },
     "directmusic": {
         "label": "DirectMusic",
@@ -359,6 +427,7 @@ COMPONENT_MAP = {
             "label": "DirectMusic",
             "version": "Jun2010",
             "type": "directx_redist",
+            "sha256": "053f76dcbb28802e23341b6a787e3b0791c0fa5c8d4d011b1044172dbf89c73b",
             "redist_file": "DirectX_Jun2010_redist.exe",
             "redist_url": "https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/DirectX_Jun2010_redist.exe",
             "dlls": {"dmusic32.dll": ["x86"]},
@@ -372,6 +441,7 @@ COMPONENT_MAP = {
             "label": "DirectX 9",
             "version": "Jun2010",
             "type": "directx_redist",
+            "sha256": "053f76dcbb28802e23341b6a787e3b0791c0fa5c8d4d011b1044172dbf89c73b",
             "redist_file": "directx_Jun2010_redist.exe",
             "redist_url": "https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/directx_Jun2010_redist.exe",
             "dlls": {
@@ -392,6 +462,7 @@ COMPONENT_MAP = {
             "label": "DirectX 11",
             "version": "Jun2010",
             "type": "directx_redist",
+            "sha256": "053f76dcbb28802e23341b6a787e3b0791c0fa5c8d4d011b1044172dbf89c73b",
             "redist_file": "directx_Jun2010_redist.exe",
             "redist_url": "https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/directx_Jun2010_redist.exe",
             "dlls": {
@@ -523,19 +594,32 @@ class ComponentManager:
         the VC++ installers, most DirectX files — aborts inside syswow64.
         """
         wine = self._wine_for_bottle(bottle_path)
-        if wine.supports_32bit():
-            return ""
         if self._bottle_arch(bottle_path) == "win32":
             return ""
-        return (
-            "该 Wine 缺少 32 位（i386）支持：容器里的 syswow64 加载不了，"
-            "所有 32 位安装程序都会以 error c0000135 失败。\n\n"
-            "Debian/Ubuntu 补齐即可：\n"
-            "    sudo dpkg --add-architecture i386\n"
-            "    sudo apt update\n"
-            "    sudo apt install -y wine32:i386\n"
-            "或在「工具 → Wine 版本管理」下载自带 32 位的运行时"
-            "（Wine 11 / Soda / Proton 11）。")
+        if not wine.supports_32bit():
+            return (
+                "该 Wine 缺少 32 位（i386）支持：容器里的 syswow64 加载不了，"
+                "所有 32 位安装程序都会以 error c0000135 失败。\n\n"
+                "Debian/Ubuntu 补齐即可：\n"
+                "    sudo dpkg --add-architecture i386\n"
+                "    sudo apt update\n"
+                "    sudo apt install -y wine32:i386\n"
+                "或在「工具 → Wine 版本管理」下载自带 32 位的运行时"
+                "（Wine 11 / Soda / Proton 11）。")
+        # winetricks writes the registry through BOTH C:\windows\regedit.exe
+        # and C:\windows\syswow64\regedit.exe on a win64 prefix; a prefix
+        # created before wine32 existed has an almost empty syswow64, so those
+        # calls die and the only clue left is a bare `recvmsg` line.
+        if wine.prefix_32bit_state(bottle_path) == "broken_prefix":
+            return (
+                "这个容器的前缀缺 32 位半边：syswow64 里只有几个系统文件，"
+                "而 winetricks 每一步都要调用 C:\\windows\\syswow64\\regedit.exe"
+                "（字体、运行库、.NET 都是如此），安装会中途断掉并留下 "
+                "wine client error / recvmsg。\n\n"
+                "到容器「组件」页点「修复 32 位半边」重建这批文件后重试；"
+                "修不好就直接新建一个容器（现在 Wine 已带 32 位组件，"
+                "新前缀会一次建全）。")
+        return ""
 
     def _explain_32bit(self, bottle_path: str, log: str) -> str:
         """Put the actionable reason in front of a raw c0000135 log."""
@@ -573,6 +657,12 @@ class ComponentManager:
             name = gc.get("redist_file") or (Path(url).name if url else "")
             if url and name:
                 targets.append((url, str(cache_dir / name)))
+        # winetricks pulls .NET / font payloads itself; downloading them here
+        # is what makes "只下载" cover the slowest components as well.
+        for entry in info.get("winetricks_files") or []:
+            targets.append((entry["url"],
+                            str(self.config.cache_dir / "winetricks"
+                                / entry["cache_dir"] / entry["file"])))
         return targets
 
     def prefetch(self, component_name: str,
@@ -602,13 +692,16 @@ class ComponentManager:
             # so there is nothing to do here beyond saying so.
             return True, f"{label} 的文件由 winetricks 在安装时下载"
 
+        gc = info.get("gitcode") or {}
+        pinned = (gc.get("sha256") or "").lower()
+
         cached = 0
         for index, (url, local_path) in enumerate(targets):
             if cancel_event is not None and cancel_event.is_set():
                 return False, "已取消"
             if Path(local_path).exists():
                 valid, _message = self._verify_file(local_path)
-                if valid:
+                if valid and self._pinned_ok(local_path, pinned):
                     cached += 1
                     continue
                 try:
@@ -623,6 +716,11 @@ class ComponentManager:
                 cancel_event=cancel_event)
             if not ok:
                 return False, f"{label}: {error}"
+            if not self._pinned_ok(local_path, pinned):
+                with contextlib.suppress(OSError):
+                    os.remove(local_path)
+                return False, (f"{label} 的校验值与发布页不符，已丢弃"
+                               "（镜像可能被篡改，请换网络重试）")
 
         total = len(targets)
         if cached == total:
@@ -676,9 +774,13 @@ class ComponentManager:
 
         # Only the paths that *run* a Windows installer need 32-bit Wine;
         # DXVK/VKD3D/FAudio just copy files, so they are not blocked here.
-        precompiled = (info.get("gitcode") or {}).get("type")
-        runs_installer = not (info.get("direct")
-                              or precompiled == "precompiled_tarball")
+        install_type = (info.get("gitcode") or {}).get("type")
+        needs_32bit = info.get("needs_32bit")
+        if needs_32bit is None:
+            needs_32bit = not (info.get("direct")
+                               or install_type in ("precompiled_tarball",
+                                                   "directx_redist"))
+        runs_installer = bool(needs_32bit)
         if runs_installer:
             blocker = self._32bit_blocker(bottle_path)
             if blocker:
@@ -725,11 +827,22 @@ class ComponentManager:
             if progress_callback:
                 progress_callback(0, 100, f"{info['label']} 已取消")
             return False, "已取消", {}, []
+        except Exception as error:  # noqa: BLE001 - the UI thread must survive
+            # Each branch has its own handling, but a failure before it starts
+            # (mkdir on a full disk, a permission error) used to propagate all
+            # the way into the Qt thread.
+            if progress_callback:
+                progress_callback(0, 100, f"{info['label']} 安装失败")
+            return False, f"{info['label']}: {error}", {}, []
 
     def _explain_result(self, bottle_path: str, result: tuple) -> tuple:
         """Same (ok, log, overrides, files), with the reason in front."""
         ok, log, overrides, files = result
         if ok or not log:
+            return result
+        if log.startswith("安装超时"):
+            # Already explained; the recvmsg lines after our own kill would
+            # otherwise be blamed on a broken session.
             return result
 
         hints = []
@@ -758,8 +871,11 @@ class ComponentManager:
         if state == "no_wine32":
             return (hint + "\n这个 Wine 不带 32 位组件：先点「补齐 32 位支持」"
                     "（安装 wine32:i386）再重试。")
-        return (hint + "\n先结束容器会话（任务管理器 → 容器会话 → 结束），"
-                "确认没有程序在跑，再重新安装。")
+        prefix = shlex.quote(str(bottle_path))
+        return (hint + "\n先结束容器会话并确认 wineserver 已退出，可在终端执行：\n"
+                f"WINEPREFIX={prefix} wineserver -k\n"
+                "再确认没有 wine 进程。\n如果日志里只有这一行 recvmsg，"
+                "多半是安装器自己中途退出，请把上面的「完整日志」路径里的内容发我。")
 
     def uninstall(self, component_name: str, bottle_path: str,
                   files: List[str] = None, overrides: dict = None,
@@ -788,6 +904,10 @@ class ComponentManager:
         windows = Path(bottle_path) / "drive_c" / "windows"
         restored, removed, problems = 0, 0, []
         for rel_path in files:
+            rel_path = str(rel_path or "")
+            if not rel_path or Path(rel_path).is_absolute():
+                problems.append(f"跳过可疑记录: {rel_path}")
+                continue
             target = windows / rel_path
             backup = target.with_name(target.name + ".bck")
             try:
@@ -892,12 +1012,11 @@ class ComponentManager:
 
     # ---- bottle layout / DLL placement helpers -------------------------
 
-    @staticmethod
-    def _bottle_arch(bottle_path: str) -> str:
+    def _bottle_arch(self, bottle_path: str) -> str:
         """'win32' or 'win64' for a prefix (win64 when it cannot be read)."""
         try:
-            from .wine import Wine
-            arch = Wine().get_prefix_arch(bottle_path)
+            arch = self._wine_for_bottle(bottle_path).get_prefix_arch(
+                bottle_path)
             return arch if arch in ("win32", "win64") else "win64"
         except Exception:
             return "win64"
@@ -928,7 +1047,10 @@ class ComponentManager:
             return str(Path(target).relative_to(
                 Path(bottle_path) / "drive_c" / "windows"))
         except ValueError:
-            return str(target)
+            # Returning the absolute path used to make `windows / rel_path`
+            # collapse to that absolute path, so uninstall could delete a file
+            # anywhere on the system. Skip the record instead.
+            return ""
 
     @staticmethod
     def _install_dll_file(source: Path, target: Path) -> bool:
@@ -977,6 +1099,52 @@ class ComponentManager:
                 return child
         return children[0] if children else root
 
+    @staticmethod
+    def _terminate_process_group(process, timeout: float = 5.0):
+        """Kill the installer with everything it started.
+
+        winetricks is a bash script; the msiexec, wine and wineserver processes
+        it launches share its session. Killing only the script leaves them
+        writing into the prefix, so retrying right away hits half-written files
+        (and a second wineserver).
+        """
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        except OSError:
+            with contextlib.suppress(OSError):
+                process.kill()
+        try:
+            process.wait(timeout=timeout)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except OSError:
+            with contextlib.suppress(OSError):
+                process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=timeout)
+
+    @classmethod
+    def _run_grouped(cls, cmd, env, timeout: int, **popen_kwargs):
+        """`subprocess.run` for installers: a timeout also kills the group.
+
+        A redist .exe starts msiexec and a wineserver of its own; killing only
+        the parent leaves them writing into the prefix.
+        """
+        process = subprocess.Popen(
+            cmd, env=env, start_new_session=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, **popen_kwargs)
+        try:
+            out, err = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            cls._terminate_process_group(process)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.communicate(timeout=5)
+            raise
+        return subprocess.CompletedProcess(cmd, process.returncode, out, err)
+
     def _read_dll_overrides(self, wine, bottle_path: str) -> Dict[str, str]:
         """Read back HKCU DllOverrides (empty dict when unreadable)."""
         try:
@@ -991,6 +1159,46 @@ class ComponentManager:
             if match:
                 overrides[match.group(1).lower()] = match.group(2)
         return overrides
+
+    @staticmethod
+    def _parse_speed(line: str) -> str:
+        """'  1.2 MB/s' from a downloader line ('' when there is no rate)."""
+        match = _SPEED_RE.search(line)
+        if not match:
+            return ""
+        value, unit = match.groups()
+        return f"  {value.replace(',', '.')} {unit.upper()}B/s"
+
+    @staticmethod
+    def _font_names(bottle_path: str) -> set:
+        """File names currently present in drive_c/windows/Fonts."""
+        fonts = Path(bottle_path) / "drive_c" / "windows" / "Fonts"
+        try:
+            return {entry.name for entry in fonts.iterdir()
+                    if entry.is_file()}
+        except OSError:
+            return set()
+
+    def _pinned_ok(self, path, expected: str) -> bool:
+        """Hash check for a pinned download (True when nothing is pinned)."""
+        expected = (expected or "").lower()
+        if not expected:
+            return True
+        return self._sha256_file(path) == expected
+
+    @staticmethod
+    def _override_diff(before: Dict[str, str],
+                       after: Dict[str, str]) -> Dict[str, str]:
+        """Overrides this install added or changed.
+
+        Reading the whole DllOverrides key back attributed every other
+        component's entries to the one being installed, so uninstalling
+        corefonts could drop DXVK's dxgi override.
+        """
+        return {
+            name: value for name, value in after.items()
+            if before.get(name) != value
+        }
 
     @staticmethod
     def _override_reg_text(overrides: Dict[str, str]) -> str:
@@ -1426,6 +1634,10 @@ class ComponentManager:
 
         # .exe — check MZ header
         if ext == ".exe":
+            # A truncated download keeps the MZ header but loses most of the
+            # payload; every installer we fetch is far bigger than this floor.
+            if path.stat().st_size < 64 * 1024:
+                return False, "可执行文件被截断（小于 64 KiB）"
             try:
                 with open(filepath, "rb") as f:
                     header = f.read(2)
@@ -1497,9 +1709,16 @@ class ComponentManager:
         except OSError as e:
             return False, f"无法创建缓存目录 {cache_dir}: {e}", {}, []
 
+        # A win32 prefix can never use the x64 package; skipping it here
+        # avoids downloading ~25 MB that would be discarded below.
+        bottle_arch = self._bottle_arch(bottle_path)
+
+        newer_installed = False
         local_files = []
         for arch_key, url in urls.items():
             if not url:
+                continue
+            if bottle_arch == "win32" and arch_key == "x64":
                 continue
             file_name = Path(url).name
             local_path = str(cache_dir / file_name)
@@ -1532,7 +1751,6 @@ class ComponentManager:
                 label, local_files, bottle_path, progress_callback,
                 redist.get("overrides", {}), cancel_event)
 
-        bottle_arch = self._bottle_arch(bottle_path)
         success_codes = set(redist.get("success_codes", (0,)))
 
         # Run each installer silently via wine (x86 first, then x64). App-wide
@@ -1554,24 +1772,34 @@ class ComponentManager:
                 env["WINE"] = wine_bin
                 cmd = [wine_bin, local_path] + install_args.split()
                 try:
-                    result = subprocess.run(cmd, env=env, capture_output=True,
-                                            text=True, encoding="utf-8",
-                                            errors="replace", timeout=900)
+                    result = self._run_grouped(
+                        cmd, env, 900, text=True, encoding="utf-8",
+                        errors="replace")
                 except subprocess.TimeoutExpired:
                     return False, f"安装超时（900秒）: {pkg_name}", {}, []
                 if result.returncode not in success_codes:
                     err_out = (result.stderr.strip() or result.stdout.strip()
                                or f"退出码 {result.returncode}")
                     return False, f"{pkg_name} 安装失败: {err_out}", {}, []
+                if result.returncode == 1638:
+                    newer_installed = True
 
         # The redistributable's own MSI skips files when Wine's builtin
         # reports a higher version (wine bug 57518), leaving a runtime that
         # looks installed but cannot load. Overlay the core DLLs straight
         # from the package, then make Wine actually prefer the native ones.
         check_cancel(cancel_event)
-        problems = self._overlay_redist_dlls(
-            label, local_files, bottle_path,
-            list(redist.get("verify_dlls", {})), progress_callback)
+        if newer_installed:
+            # 1638 = "a newer version is already installed". Copying this
+            # package's DLLs over the newer ones would downgrade the runtime.
+            if progress_callback:
+                progress_callback(90, 100,
+                                  f"{label}: 已存在更高版本，跳过文件覆盖")
+            problems = ""
+        else:
+            problems = self._overlay_redist_dlls(
+                label, local_files, bottle_path,
+                list(redist.get("verify_dlls", {})), progress_callback)
         if problems:
             return False, problems, {}, []
 
@@ -1758,6 +1986,8 @@ class ComponentManager:
 
         except subprocess.TimeoutExpired:
             return False, "提取超时", {}, []
+        except InstallCancelled:
+            raise
         except Exception as e:
             return False, str(e), {}, []
         finally:
@@ -1773,15 +2003,16 @@ class ComponentManager:
         if path.lower().endswith((".tar.zst", ".tzst")):
             # tarfile (as of Python 3.13) has no zstd support — stream the
             # decompressed bytes from the zstd CLI straight into tarfile.
+            err_file = tempfile.TemporaryFile()
             try:
                 proc = subprocess.Popen(["zstd", "-dc", path],
                                         stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE)
+                                        stderr=err_file)
             except FileNotFoundError:
                 return False, "未找到 zstd 命令，无法解压 .tar.zst（请安装 zstd）"
             try:
                 with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
-                    tf.extractall(dest_dir)
+                    _extract_all(tf, dest_dir)
             except (tarfile.TarError, EOFError, OSError) as e:
                 proc.kill()
                 proc.wait()
@@ -1789,16 +2020,16 @@ class ComponentManager:
             finally:
                 if proc.stdout:
                     proc.stdout.close()
-            err_out = proc.stderr.read().decode("utf-8", "replace").strip() if proc.stderr else ""
-            if proc.stderr:
-                proc.stderr.close()
+            err_file.seek(0)
+            err_out = err_file.read().decode("utf-8", "replace").strip()
+            err_file.close()
             if proc.wait() != 0:
                 return False, f"zstd 解压失败: {err_out[:200]}"
             return True, ""
 
         try:
             with tarfile.open(path, "r:*") as tf:
-                tf.extractall(dest_dir)
+                _extract_all(tf, dest_dir)
             return True, ""
         except (tarfile.TarError, EOFError, OSError) as e:
             return False, f"解压失败: {e}"
@@ -1825,7 +2056,10 @@ class ComponentManager:
             progress_callback(0, 100, f"准备安装 {label} {version}...")
 
         cache_dir = self.config.cache_dir / component_name
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            return False, f"无法创建缓存目录 {cache_dir}: {error}", {}, []
         local_path = str(cache_dir / tarball_file)
 
         # Reuse a cached archive instead of downloading it again
@@ -1844,6 +2078,21 @@ class ComponentManager:
                 cancel_event=cancel_event)
             if not ok:
                 return False, err, {}, []
+
+        pinned = gc.get("sha256", "")
+        if not self._pinned_ok(local_path, pinned):
+            # A mirror could have served something else; release assets are
+            # immutable, so drop it and take one more fresh copy.
+            with contextlib.suppress(OSError):
+                os.remove(local_path)
+            ok, err = self._download_and_verify(
+                tarball_url, local_path, progress_callback, label,
+                cancel_event=cancel_event)
+            if not ok:
+                return False, err, {}, []
+            if not self._pinned_ok(local_path, pinned):
+                return False, (f"{label} 的校验值与发布页不符，已拒绝安装"
+                               "（镜像可能被篡改，请换网络重试）"), {}, []
 
         check_cancel(cancel_event)
         if progress_callback:
@@ -1957,6 +2206,19 @@ class ComponentManager:
                     cancel_event=cancel_event)
                 if not ok:
                     return False, f"缓存损坏，重新下载失败: {err}", {}, []
+
+        pinned = gc.get("sha256", "")
+        if not self._pinned_ok(local_path, pinned):
+            with contextlib.suppress(OSError):
+                os.remove(local_path)
+            ok, err = self._download_and_verify(
+                redist_url, local_path, progress_callback, gc_label,
+                cancel_event=cancel_event)
+            if not ok:
+                return False, err, {}, []
+            if not self._pinned_ok(local_path, pinned):
+                return False, (f"{gc_label} 的校验值与微软发布页不符，"
+                               "已拒绝提取"), {}, []
 
         check_cancel(cancel_event)
         if progress_callback:
@@ -2160,9 +2422,20 @@ class ComponentManager:
             if not ok:
                 return False, []
         if not self._cab_integrity_ok(msi_path):
+            # The preset ships read-only in the .deb, so deleting it does
+            # nothing; fall back to downloading a good copy into the user
+            # cache (this is the repair path the docstring promises).
             with contextlib.suppress(OSError):
                 msi_path.unlink()
-            return False, []
+            cache_msi.parent.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                cache_msi.unlink()
+            ok, _ = self._download_and_verify(
+                spec["url"], str(cache_msi), progress_callback,
+                info["label"])
+            if not ok or not self._cab_integrity_ok(cache_msi):
+                return False, []
+            msi_path = cache_msi
 
         targets = self._system_dirs(bottle_path)
         extract_dir = tempfile.mkdtemp(prefix=f"winbridge_{info['label']}_msi_")
@@ -2259,6 +2532,11 @@ class ComponentManager:
         suspended = self._suspend_app_overrides(bottle_path)
         try:
             wine = self._wine_for_bottle(bottle_path)
+            # winetricks writes overrides itself; remember the state first so
+            # only *its* changes are recorded on the bottle. Reading the whole
+            # key back used to attribute DXVK's overrides to every component.
+            overrides_before = self._read_dll_overrides(wine, bottle_path)
+            fonts_before = self._font_names(bottle_path)
             env = wine.environment()
             env["WINEPREFIX"] = bottle_path
             # Disable mono/gecko auto-install (wineboot tries to download
@@ -2274,9 +2552,10 @@ class ComponentManager:
             # Verbs that need their own override set (dotnet48 runs its
             # installer with fusion=b and must not have mscoree disabled).
             env.update(info.get("winetricks_env", {}))
-            # Point winetricks at the project-integrated metadata (fonts/*.vars etc.)
-            # so composite verbs like allfonts/cjkfonts enumerate sub-verbs without
-            # needing runtime network access.
+            # Advisory only: the shipped winetricks regenerates its metadata
+            # into a per-run workdir and overwrites this variable, so composite
+            # verbs (allfonts/cjkfonts) always work without the project tree.
+            # Kept so an older/patched winetricks that honours it still can.
             project_root = Path(__file__).resolve().parent.parent.parent
             metadata_dir = project_root / "winetricks" / "metadata"
             if metadata_dir.exists():
@@ -2285,10 +2564,10 @@ class ComponentManager:
             # some SourceForge URLs in CN networks (0 B/s until timeout), which
             # freezes the UI. curl is more resilient and respects our timeouts.
             env["WINETRICKS_DOWNLOADER"] = "curl"
-            # winetricks fetches many assets (fonts etc.) straight from
-            # GitHub; give it the same mirror list so those go through a
-            # mirror too. winetricks retries with the next prefix — the
-            # original GitHub URL is used as the final fallback.
+            # The shipped winetricks has a mirror patch: it tries these
+            # prefixes for github.com/raw.githubusercontent.com URLs, one per
+            # attempt, then falls back to the original URL. (Upstream
+            # winetricks has no such variable — this tree does.)
             env["WINETRICKS_GH_MIRROR"] = " ".join(GITHUB_MIRRORS)
             # Force winetricks to trust the local cache without sha256
             # verification. Our pre-downloaded files in components/ may not
@@ -2318,9 +2597,20 @@ class ComponentManager:
             if not preset_roots and progress_callback:
                 # No presets at all: everything comes off the network, which
                 # is exactly where the big payloads (win7sp1, dotnet48) fail
-                # on a slow link. Say so instead of looking like a hang.
-                progress_callback(
-                    2, 100, "未找到预置缓存，本次安装将联网下载全部文件（较慢）")
+                # on a slow link. Say so instead of looking like a hang —
+                # unless the cache already has them, which is the common case
+                # after "下载组件文件（不安装）".
+                pending = [entry["file"] for entry
+                           in (info.get("winetricks_files") or [])
+                           if not (wt_cache / entry["cache_dir"]
+                                   / entry["file"]).exists()]
+                if info.get("winetricks_files") and not pending:
+                    progress_callback(2, 100, "组件文件已在缓存，无需联网下载")
+                else:
+                    detail = ("：" + "、".join(pending)) if pending else ""
+                    progress_callback(
+                        2, 100,
+                        f"未找到预置缓存，本次安装要联网下载{detail}（较慢）")
             for preset_root in preset_roots:
                 try:
                     for pkg_dir in preset_root.iterdir():
@@ -2379,14 +2669,12 @@ class ComponentManager:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 bufsize=0,  # unbuffered for real-time \r progress
+                start_new_session=True,
             )
 
             # Read output char by char to handle \r (wget/curl progress)
             last_msg = ""
             buf = ""
-            speed_pattern = re.compile(
-                r'(\d+(?:[,.]\d+)?)\s*([KMGT])(?:[Bb]?)(?:\/s|/s|)'
-            )
 
             def is_error_line(line: str) -> bool:
                 """Check if a line looks like an error worth reporting."""
@@ -2403,6 +2691,30 @@ class ComponentManager:
                 ]
                 return any(k in lower for k in keywords)
 
+            full_log: List[str] = []
+            log_path = None
+            data_dir = getattr(self.config, "data_dir", None)
+            if data_dir:
+                try:
+                    log_dir = Path(data_dir) / "logs"
+                    log_dir.mkdir(parents=True, exist_ok=True)
+                    log_path = log_dir / (
+                        f"component-{component_name}-"
+                        f"{time.strftime('%Y%m%d-%H%M%S')}.log")
+                except OSError:
+                    log_path = None
+
+            def write_full_log():
+                """Keep the whole installer output; the UI only shows 20 lines."""
+                if log_path is None:
+                    return ""
+                try:
+                    log_path.write_text("\n".join(full_log),
+                                        encoding="utf-8")
+                except OSError:
+                    return ""
+                return f"\n\n完整日志: {log_path}"
+
             def flush_line(line):
                 """Process a complete line (ended by \n or \r)."""
                 if not line.strip():
@@ -2412,15 +2724,8 @@ class ComponentManager:
                 # reaches the progress bar or the error log.
                 if "libstdbuf.so" in lower or "wrong elf class" in lower:
                     return
-                speed_str = ""
-                for match in speed_pattern.finditer(line):
-                    val, unit = match.groups()
-                    val_clean = val.replace(",", ".")
-                    unit_clean = unit.upper() if unit else ""
-                    if unit_clean:
-                        speed_str = f"  {val_clean} {unit_clean}B/s"
-                    else:
-                        speed_str = f"  {val_clean} B/s"
+                full_log.append(line)
+                speed_str = self._parse_speed(line)
 
                 if "downloading" in lower or "download" in lower:
                     if progress_callback:
@@ -2446,18 +2751,18 @@ class ComponentManager:
 
             while True:
                 if cancel_event is not None and cancel_event.is_set():
-                    process.kill()
-                    process.wait()
+                    self._terminate_process_group(process)
                     if progress_callback:
                         progress_callback(0, 100, f"{info['label']} 已取消")
-                    return False, "已取消", {}, []
+                    raise InstallCancelled()
                 if time.monotonic() > idle_deadline:
                     # No output for idle_timeout seconds — process is stuck
-                    process.kill()
-                    process.wait()
+                    self._terminate_process_group(process)
                     if progress_callback:
                         progress_callback(0, 100, f"⏰ {info['label']} 安装无响应，已终止")
-                    return False, f"安装超时（{idle_timeout}秒无输出）", {}, []
+                    return (False,
+                            f"安装超时（{idle_timeout} 秒没有任何输出，已终止）"
+                            + write_full_log(), {}, [])
 
                 # Poll at most a second so the cancel button reacts promptly
                 wait = 1.0 if cancel_event is not None else max(
@@ -2488,6 +2793,8 @@ class ComponentManager:
 
             success = process.returncode == 0
             error_log = "\n".join(error_lines[-20:]) if error_lines else ""
+            if not success:
+                error_log = (error_log + write_full_log()).strip()
 
             # Components whose MSI winetricks cannot drive to completion (Wine
             # 11 returns 84 for the old msxml3 MSI) are repaired by extracting
@@ -2519,7 +2826,14 @@ class ComponentManager:
                 try:
                     w = self._wine_for_bottle(bottle_path)
                     w.register_all_fonts(bottle_path)
-                    applied_overrides = self._read_dll_overrides(w, bottle_path)
+                    after = self._read_dll_overrides(w, bottle_path)
+                    applied_overrides = self._override_diff(
+                        overrides_before, after)
+                    # winetricks only drops font files into Fonts/; record the
+                    # new ones so uninstall can take them back out.
+                    for name in sorted(self._font_names(bottle_path)
+                                       - fonts_before):
+                        installed_files.append(f"Fonts/{name}")
                 except Exception:
                     pass  # font registration is best-effort, not fatal
 
@@ -2530,10 +2844,14 @@ class ComponentManager:
             return success, error_log, applied_overrides, installed_files
 
         except subprocess.TimeoutExpired:
-            process.kill()
+            self._terminate_process_group(process)
             if progress_callback:
                 progress_callback(0, 100, f"⏰ {info['label']} 安装超时")
-            return False, f"安装超时（600秒）", {}, []
+            return False, "安装超时（600秒）", {}, []
+        except InstallCancelled:
+            # `install()` turns this into "已取消"; swallowing it here used to
+            # surface as 失败 with an empty reason.
+            raise
         except Exception as e:
             err = str(e)
             if progress_callback:

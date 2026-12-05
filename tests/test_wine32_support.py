@@ -74,7 +74,8 @@ def make_manager(wine_ok: bool, arch: str = "win64") -> ComponentManager:
                              components_dir=Path("/tmp/components"))
     manager = ComponentManager(config)
     manager._wine_for_bottle = lambda _path: SimpleNamespace(
-        supports_32bit=lambda: wine_ok)
+        supports_32bit=lambda: wine_ok,
+        prefix_32bit_state=lambda _b: "ok" if wine_ok else "no_wine32")
     manager._bottle_arch = lambda _path: arch
     return manager
 

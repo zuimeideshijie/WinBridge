@@ -1,7 +1,10 @@
 """Tests for the task manager's selection handling and process naming."""
 
 import os
+import shutil
+import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -186,49 +189,33 @@ class ZombieAncestryTests(unittest.TestCase):
     """Real /proc check: an unreaped process belongs to its session's bottle."""
 
     def test_a_zombie_under_the_session_is_attributed(self):
-        import shutil
-        import subprocess
-        import time
+        """A process we never wait for stays a zombie; it must be listed.
+
+        The child is spawned by the test itself so the parent (and therefore
+        the mocked session) is known — a helper process made this racy.
+        """
         from unittest import mock
 
         with tempfile.TemporaryDirectory() as tmp:
             prefix = Path(tmp) / "bottles" / "game"
             prefix.mkdir(parents=True)
-            # A real ELF, not a shell script: a script's zombie is reported
-            # as "[sh] <defunct>", which this test is not about.
+            # A real ELF: a shell script's zombie is reported as "[sh]".
             exe = Path(tmp) / "Player.exe"
             shutil.copy("/bin/true", exe)
             exe.chmod(0o755)
 
-            # A holder that starts the game and never waits for it, so the
-            # game stays a zombie with an unreadable environment.
-            holder = subprocess.Popen(
-                ["python3", "-c",
-                 f"import subprocess, time; "
-                 f"subprocess.Popen(['{exe}']); time.sleep(30)"])
-            self.addCleanup(holder.kill)
-            # Wait for the child to actually become a zombie; a fixed sleep is
-            # flaky on a loaded machine.
-            for _ in range(50):
-                listing = subprocess.run(
-                    ["ps", "-o", "stat=", "-p", str(holder.pid)],
-                    capture_output=True, text=True).stdout
-                if "[Player.exe]" in subprocess.run(
-                        ["ps", "-eo", "args"], capture_output=True,
-                        text=True).stdout:
-                    break
-                time.sleep(0.2)
+            child = subprocess.Popen([str(exe)])
+            self.addCleanup(child.wait)   # reap it after the assertions
+            time.sleep(0.5)
 
             wine = Wine("/usr/bin/wine")
             with mock.patch.object(Wine, "_session_pids",
-                                   return_value=[holder.pid]), \
+                                   return_value=[os.getpid()]), \
                  mock.patch.object(Wine, "_process_prefix",
                                    return_value=""):
                 processes = wine.list_processes(str(prefix))
 
             zombies = [item for item in processes if item.get("zombie")]
-            # Other tests in this module leave zombies of their own, so look
-            # for ours rather than demanding it be the only one.
             self.assertIn("Player.exe", [item["name"] for item in zombies])
             ours = next(item for item in zombies
                         if item["name"] == "Player.exe")
